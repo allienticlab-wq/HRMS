@@ -1,0 +1,6 @@
+{
+  "name": "Allientic HRMS",
+  "description": "Enterprise Employee Onboarding, Human Resource Management, Zoho Payroll Integration, and Employee Self-Service System for Allientic Lab Technologies (https://hr.xperiserv.in).",
+  "requestFramePermissions": ["geolocation", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
