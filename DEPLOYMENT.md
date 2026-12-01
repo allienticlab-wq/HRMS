@@ -1,51 +1,43 @@
-# Allientic HRMS — Deployment & Operations Guide
+# Allientic HRMS — Easy Deployment Guide (Easypanel & Docker)
 
 **Product:** Allientic HRMS  
 **Company:** Allientic Lab Technologies Pvt. Ltd.  
 **Canonical Domain:** `https://hr.xperiserv.in`
 
-## Single-Domain Architecture
-All portals and backend APIs run under `https://hr.xperiserv.in`:
-- Main Gateway: `https://hr.xperiserv.in`
-- Super Admin Control Panel: `https://hr.xperiserv.in/admin`
-- HR Dashboard: `https://hr.xperiserv.in/admin/hr`
-- Payroll & Zoho Console: `https://hr.xperiserv.in/admin/payroll`
-- Manager Portal: `https://hr.xperiserv.in/manager`
-- Employee Self-Service Portal: `https://hr.xperiserv.in/employee`
-- OpenAPI / Swagger Explorer: `https://hr.xperiserv.in/api-docs`
-- REST API Base: `https://hr.xperiserv.in/api`
+---
 
-## Required Server Environment Variables
-Configure these in your Cloud Run / Secrets panel (never expose on the frontend):
-- `SQL_HOST`, `SQL_DB_NAME`, `SQL_USER`, `SQL_PASSWORD` (runtime app user)
-- `SQL_ADMIN_USER`, `SQL_ADMIN_PASSWORD` (Drizzle schema migrations)
-- `ENCRYPTION_KEY` (32+ character secret for AES-256-GCM field encryption of PAN, bank accounts, MFA secrets, and Zoho tokens)
-- `SESSION_SECRET` (HMAC signing secret for local session tokens)
-- `SUPER_ADMIN_PASSCODE` (optional override for initial Super Admin sign-in)
-- `ZOHO_CLIENT_ID`, `ZOHO_CLIENT_SECRET`, `ZOHO_ORG_ID`, `ZOHO_ACCOUNTS_DOMAIN`, `ZOHO_PAYROLL_API_DOMAIN`
-- `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`
+## Option A: One-Step Easypanel Deployment (Recommended)
 
-## Build & Start Commands
+1. Push this repository to GitHub.
+2. In **Easypanel**, create a new project (e.g. `allientic-hrms`).
+3. Click **+ Service → Postgres** (e.g. `postgres`) and copy its internal connection string (`postgres://...`).
+4. Click **+ Service → App**, connect your GitHub repository, and set **Build** to **Dockerfile** (uses the included `/Dockerfile` automatically).
+5. Add these **Environment Variables**:
+   - `DATABASE_URL` = your Easypanel Postgres connection string
+   - `ENCRYPTION_KEY` = random 32+ character secret
+   - `SESSION_SECRET` = random 32+ character secret
+   - `APP_URL` = `https://hr.xperiserv.in`
+   - `PRIMARY_DOMAIN` = `https://hr.xperiserv.in`
+   - *(Optional)* `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` for Email OTP
+6. Under **Mounts**, add a volume at `/app/storage` so uploaded KYC/onboarding documents persist across redeploys.
+7. Under **Domains**, add `hr.xperiserv.in` on **HTTPS → Port 3000**, and click **Deploy**.
+
+On startup, `docker-entrypoint.sh` automatically pushes the PostgreSQL schema and starts Allientic HRMS on port `3000`. Visit `https://hr.xperiserv.in/admin` to claim your Super Admin account.
+
+---
+
+## Option B: Docker Compose (Any VPS / Easypanel Compose)
+
 ```bash
-npm run build
-NODE_ENV=production npm start
+docker compose up -d --build
 ```
 
-## Nginx Single-Domain Reverse Proxy Example (`hr.xperiserv.in`)
-```nginx
-server {
-    listen 443 ssl http2;
-    server_name hr.xperiserv.in;
+Starts PostgreSQL 16 + Allientic HRMS on port `3000` with persistent volumes (`pg_data` and `hrms_storage`).
 
-    client_max_body_size 15M;
+---
 
-    location / {
-        proxy_pass http://127.0.0.1:3000;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-}
-```
+## Single-Domain Routes
+- Main Gateway & Employee Portal: `https://hr.xperiserv.in/employee`
+- Super Admin Control Panel: `https://hr.xperiserv.in/admin`
+- REST API Base: `https://hr.xperiserv.in/api`
+- Healthcheck: `https://hr.xperiserv.in/api/health`

@@ -4,7 +4,6 @@ import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import path from 'path';
 import fs from 'fs';
-import { createServer as createViteServer } from 'vite';
 import { authRouter } from './src/routes/authRoutes.ts';
 import { coreHrRouter } from './src/routes/coreHrRoutes.ts';
 import { operationsRouter } from './src/routes/operationsRoutes.ts';
@@ -80,6 +79,7 @@ async function startServer() {
   const distDir = path.resolve(process.cwd(), 'dist');
 
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
