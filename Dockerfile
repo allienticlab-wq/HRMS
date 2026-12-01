@@ -19,7 +19,7 @@ COPY package.json ./
 RUN npm install --omit=dev --legacy-peer-deps --no-audit --no-fund
 
 COPY --from=builder /app/dist ./dist
-COPY server.ts tsconfig.json ./
+COPY server.ts tsconfig.json firebase-applet-config.json ./
 COPY src ./src
 COPY public ./public
 COPY docker-entrypoint.sh ./
