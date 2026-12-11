@@ -378,8 +378,8 @@ export const EmployeesModule: React.FC = () => {
                     <div className="text-xs text-slate-500 dark:text-slate-400">{emp.departmentName || 'General'}</div>
                   </td>
                   <td className="py-3 px-4">
-                    <div className="text-slate-700 dark:text-slate-300 text-xs">{emp.branchName || 'Bengaluru HQ'}</div>
-                    <div className="text-xs text-slate-500 dark:text-slate-400">{emp.shiftName || 'General Shift'}</div>
+                    <div className="text-slate-700 dark:text-slate-300 text-xs">{emp.branchName || 'Unassigned'}</div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">{emp.shiftName || 'Unassigned'}</div>
                   </td>
                   <td className="py-3 px-4 text-xs">
                     <span
