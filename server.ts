@@ -9,6 +9,7 @@ import { authRouter } from './src/routes/authRoutes.ts';
 import { coreHrRouter } from './src/routes/coreHrRoutes.ts';
 import { operationsRouter } from './src/routes/operationsRoutes.ts';
 import { payrollAdminRouter } from './src/routes/payrollAdminRoutes.ts';
+import { ensureDatabaseSeeded } from './src/db/seed.ts';
 
 async function startServer() {
   const app = express();
@@ -99,6 +100,9 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Allientic HRMS running on http://0.0.0.0:${PORT} (Canonical domain: https://hr.xperiserv.in)`);
+    ensureDatabaseSeeded().catch((err) => {
+      console.error('Startup database initialization warning:', err);
+    });
   });
 }
 
