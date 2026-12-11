@@ -4,6 +4,7 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { AuthGateway } from './components/AuthGateway';
 import { PortalShell, PortalVariant } from './components/PortalShell';
 import { ApiDocsPage } from './components/modules/PayrollGovernanceModules';
+import { PublicOnboardingPage } from './components/PublicOnboardingPage';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { isAdminPortalRole } from './lib/rbac';
 
@@ -51,6 +52,7 @@ export default function App() {
           <Route path="/" element={<HomeRedirect />} />
           <Route path="/admin" element={<ProtectedPortal variant="admin" />} />
           <Route path="/employee" element={<ProtectedPortal variant="employee" />} />
+          <Route path="/onboard/:token" element={<PublicOnboardingPage />} />
           {/* Redirect any legacy secondary portal paths cleanly to the two active portals */}
           <Route path="/admin/*" element={<Navigate to="/admin" replace />} />
           <Route path="/manager" element={<Navigate to="/admin" replace />} />

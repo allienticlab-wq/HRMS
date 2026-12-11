@@ -51,6 +51,8 @@ interface WizardOrgOptions {
 interface OnboardingWizardProps {
   initialRecord?: WizardOnboardingRecord | null;
   org: WizardOrgOptions;
+  inviteToken?: string;
+  embedded?: boolean;
   onClose: () => void;
   onSaved: (message: string) => void;
 }
@@ -166,10 +168,13 @@ function inputCls(hasError?: boolean): string {
 export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   initialRecord,
   org,
+  inviteToken,
+  embedded = false,
   onClose,
   onSaved,
 }) => {
   const { apiFetch, apiDownload, user } = useAuth();
+  const isCandidateMode = Boolean(inviteToken);
   const existingDraft = (initialRecord?.draftData || {}) as Record<string, unknown>;
 
   const [recordId, setRecordId] = useState<number | undefined>(initialRecord?.id);
@@ -183,6 +188,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     candidateName: initialRecord?.candidateName || '',
     inviteEmail: initialRecord?.inviteEmail || '',
     personalEmail: String(existingDraft.personalEmail || initialRecord?.inviteEmail || ''),
+    workEmail: String(existingDraft.workEmail || ''),
     phone: String(existingDraft.phone || ''),
     dateOfBirth: String(existingDraft.dateOfBirth || ''),
     bloodGroup: String(existingDraft.bloodGroup || ''),
@@ -336,7 +342,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     });
 
     const draftData: Record<string, unknown> = {
-      personalEmail: personal.personalEmail.trim(),
+      personalEmail: personal.personalEmail.trim() || personal.inviteEmail.trim(),
+      ...(personal.workEmail.trim() ? { workEmail: personal.workEmail.trim().toLowerCase() } : {}),
       phone: personal.phone.trim(),
       dateOfBirth: personal.dateOfBirth,
       bloodGroup: personal.bloodGroup,
@@ -371,7 +378,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     };
   };
 
-  // Ensure an onboarding record exists in PostgreSQL before saving/uploading
+  // Ensure an onboarding record exists in PostgreSQL before saving/uploading (Admin wizard mode)
   const ensureRecordExists = async (): Promise<number> => {
     if (recordId) return recordId;
     if (personal.candidateName.trim().length < 2 || !EMAIL_RE.test(personal.inviteEmail.trim())) {
@@ -385,29 +392,53 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
         departmentId: personal.departmentId ? Number(personal.departmentId) : null,
         designationId: personal.designationId ? Number(personal.designationId) : null,
         dateOfJoining: personal.dateOfJoining,
+        sendEmail: false,
       }),
     });
     setRecordId(created.id);
     return created.id;
   };
 
+  const publicFetchJson = async <T,>(url: string, init: RequestInit): Promise<T> => {
+    const res = await fetch(url, init);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+    }
+    return data as T;
+  };
+
   const handleSaveDraft = async (nextStep?: number, closeAfter = false) => {
     setBannerError(null);
     setSaving(true);
     try {
-      const id = await ensureRecordExists();
       const payload = buildDraftPayload();
       setChecklist(payload.checklist);
-      await apiFetch(`/api/onboarding/${id}/advance`, {
-        method: 'POST',
-        body: JSON.stringify({
-          action: 'save_draft',
-          currentStep: nextStep ?? step,
-          ...payload,
-        }),
-      });
+
+      if (inviteToken) {
+        await publicFetchJson(`/api/onboarding/invite/${encodeURIComponent(inviteToken)}/save`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'save_draft',
+            currentStep: nextStep ?? step,
+            ...payload,
+          }),
+        });
+      } else {
+        const id = await ensureRecordExists();
+        await apiFetch(`/api/onboarding/${id}/advance`, {
+          method: 'POST',
+          body: JSON.stringify({
+            action: 'save_draft',
+            currentStep: nextStep ?? step,
+            ...payload,
+          }),
+        });
+      }
+
       if (closeAfter) {
-        onSaved('Onboarding draft saved. You can resume anytime from the same step.');
+        onSaved('Onboarding draft saved. You can resume anytime from the same link.');
       }
     } catch (err: unknown) {
       setBannerError(err instanceof Error ? err.message : 'Unable to save draft.');
@@ -458,10 +489,15 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       fd.append('category', slot.category);
       fd.append('visibility', 'hr_only');
 
-      const uploaded = await apiFetch<{ id: number; fileName: string; fileSize: number }>('/api/documents/upload', {
-        method: 'POST',
-        body: fd,
-      });
+      const uploaded = inviteToken
+        ? await publicFetchJson<{ id: number; fileName: string; fileSize: number }>(
+            `/api/onboarding/invite/${encodeURIComponent(inviteToken)}/upload`,
+            { method: 'POST', body: fd }
+          )
+        : await apiFetch<{ id: number; fileName: string; fileSize: number }>('/api/documents/upload', {
+            method: 'POST',
+            body: fd,
+          });
 
       const docEntry: WizardUploadedDoc = {
         slotId: slot.id,
@@ -520,21 +556,51 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
     setSaving(true);
     try {
-      const id = await ensureRecordExists();
       const payload = buildDraftPayload();
-      await apiFetch(`/api/onboarding/${id}/advance`, {
-        method: 'POST',
-        body: JSON.stringify({
-          action: completeImmediately ? 'complete' : 'submit',
-          currentStep: 4,
-          ...payload,
-        }),
-      });
-      onSaved(
-        completeImmediately
-          ? `Onboarding completed for ${personal.candidateName} — Employee ID issued and encrypted payroll record created.`
-          : `Onboarding dossier submitted for ${personal.candidateName} and queued for HR verification.`
-      );
+      if (inviteToken) {
+        await publicFetchJson(`/api/onboarding/invite/${encodeURIComponent(inviteToken)}/save`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'submit',
+            currentStep: 4,
+            ...payload,
+          }),
+        });
+        onSaved(
+          `Thank you, ${personal.candidateName}! Your onboarding details and documents have been submitted to HR for verification.`
+        );
+      } else {
+        if (completeImmediately && personal.workEmail.trim() && !EMAIL_RE.test(personal.workEmail.trim())) {
+          setErrors({ workEmail: 'Enter a valid Corporate / Office Email ID before completing onboarding.' });
+          setBannerError('Please enter a valid Corporate / Office Email ID.');
+          setSaving(false);
+          return;
+        }
+        const id = await ensureRecordExists();
+        const res = await apiFetch<{
+          employee?: { employeeCode: string; workEmail: string } | null;
+          emailDelivery?: { delivered: boolean; detail: string } | null;
+        }>(`/api/onboarding/${id}/advance`, {
+          method: 'POST',
+          body: JSON.stringify({
+            action: completeImmediately ? 'complete' : 'submit',
+            currentStep: 4,
+            ...(completeImmediately && personal.workEmail.trim()
+              ? { workEmail: personal.workEmail.trim().toLowerCase() }
+              : {}),
+            ...payload,
+          }),
+        });
+        const mailNote = res.emailDelivery?.delivered
+          ? ` Welcome notice emailed to ${res.employee?.workEmail || personal.workEmail}.`
+          : '';
+        onSaved(
+          completeImmediately
+            ? `Onboarding completed for ${personal.candidateName} — Employee ID ${res.employee?.employeeCode || ''} issued with Corporate Email ${res.employee?.workEmail || ''}.${mailNote}`
+            : `Onboarding dossier submitted for ${personal.candidateName} and queued for HR verification.`
+        );
+      }
     } catch (err: unknown) {
       setBannerError(err instanceof Error ? err.message : 'Submission failed.');
     } finally {
@@ -550,34 +616,50 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const displayPanMask = bank.panNumber
     ? maskPanPreview(bank.panNumber)
     : String(existingDraft.panMasked || '—');
-  const isAdmin = user && ['SUPER_ADMIN', 'HR_ADMIN', 'FINANCE_ADMIN'].includes(user.role);
+  const isAdmin = !isCandidateMode && Boolean(user && ['SUPER_ADMIN', 'HR_ADMIN', 'FINANCE_ADMIN'].includes(user.role));
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6"
-      role="dialog"
-      aria-modal="true"
+      className={
+        embedded
+          ? 'w-full'
+          : 'fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6'
+      }
+      role={embedded ? undefined : 'dialog'}
+      aria-modal={embedded ? undefined : 'true'}
       aria-labelledby="onboarding-wizard-title"
     >
-      <div className="w-full max-w-4xl max-h-[92vh] flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+      <div
+        className={
+          embedded
+            ? 'w-full flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-lg overflow-hidden'
+            : 'w-full max-w-4xl max-h-[92vh] flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden'
+        }
+      >
         {/* Top Modal Header */}
         <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 bg-slate-50/70 dark:bg-slate-950/60">
           <div>
             <h2 id="onboarding-wizard-title" className="font-display text-lg font-bold text-slate-900 dark:text-white">
-              {recordId ? `Onboarding Wizard — ${personal.candidateName || 'Candidate'}` : 'New Employee Onboarding Wizard'}
+              {isCandidateMode
+                ? `Welcome, ${personal.candidateName || 'Candidate'}`
+                : recordId
+                ? `Onboarding Wizard — ${personal.candidateName || 'Candidate'}`
+                : 'New Employee Onboarding Wizard'}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               Step {step} of 4 · All bank & PAN credentials are AES-256-GCM encrypted before saving
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close onboarding wizard"
-            className="p-2 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          {!embedded && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close onboarding wizard"
+              className="p-2 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
         {/* Interactive 4-Step Progress Stepper */}
@@ -669,16 +751,19 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Primary / Invitation Email <span className="text-red-500">*</span>
+                    Personal / Invitation Email <span className="text-red-500">*</span>
                   </label>
                   <input
                     type="email"
                     value={personal.inviteEmail}
                     disabled={Boolean(recordId)}
-                    onChange={(e) => setPersonal({ ...personal, inviteEmail: e.target.value })}
-                    placeholder="candidate@domain.com"
+                    onChange={(e) => setPersonal({ ...personal, inviteEmail: e.target.value, personalEmail: e.target.value })}
+                    placeholder="candidate@gmail.com"
                     className={`${inputCls(Boolean(errors.inviteEmail))} disabled:opacity-65`}
                   />
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    Personal email for onboarding only. HR will assign a separate Corporate / Office Email ID.
+                  </p>
                   {errors.inviteEmail && <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">{errors.inviteEmail}</p>}
                 </div>
 
@@ -1048,14 +1133,16 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                       <div className="flex items-center gap-2 shrink-0">
                         {uploaded && (
                           <>
-                            <button
-                              type="button"
-                              onClick={() => apiDownload(`/api/documents/${uploaded.documentId}/download`, uploaded.fileName)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>View</span>
-                            </button>
+                            {!isCandidateMode && (
+                              <button
+                                type="button"
+                                onClick={() => apiDownload(`/api/documents/${uploaded.documentId}/download`, uploaded.fileName)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>View</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => removeUploadedDoc(slot.id)}
@@ -1185,6 +1272,37 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                   })}
                 </div>
               </div>
+
+              {/* HR Corporate / Office Email Assignment (Admin only) */}
+              {isAdmin && !isCompleted && (
+                <div className="rounded-xl border border-indigo-200 dark:border-indigo-900/70 bg-indigo-50/50 dark:bg-indigo-950/25 p-4 space-y-2">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                    Assign Corporate / Office Email ID (HRMS Official Mail)
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                    The candidate&apos;s personal email (<span className="font-mono">{personal.inviteEmail}</span>) stays separate. Assign their company office email ID below—all announcements and official HRMS change alerts will be delivered here.
+                  </p>
+                  <input
+                    type="email"
+                    value={personal.workEmail}
+                    onChange={(e) => {
+                      setPersonal({ ...personal, workEmail: e.target.value });
+                      setErrors((prev) => {
+                        const copy = { ...prev };
+                        delete copy.workEmail;
+                        return copy;
+                      });
+                    }}
+                    placeholder={
+                      personal.candidateName.trim()
+                        ? `${personal.candidateName.trim().toLowerCase().replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, '.')}@xperiserv.in`
+                        : 'employee@xperiserv.in'
+                    }
+                    className={`${inputCls(Boolean(errors.workEmail))} font-mono text-xs`}
+                  />
+                  {errors.workEmail && <p className="text-[11px] text-red-600 dark:text-red-400">{errors.workEmail}</p>}
+                </div>
+              )}
 
               {/* Declaration */}
               <label className="flex items-start gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 p-4 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">

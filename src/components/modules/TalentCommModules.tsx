@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Award, CheckSquare, LifeBuoy, Megaphone, MessageSquare, Plus, Send, X } from 'lucide-react';
+import { Award, CheckSquare, LifeBuoy, Mail, Megaphone, MessageSquare, Plus, Send, X } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 
 const INPUT_CLS =
@@ -365,14 +365,33 @@ export const CommunicationModule: React.FC = () => {
   const [tab, setTab] = useState<'announcements' | 'tickets'>('announcements');
   const [announcements, setAnnouncements] = useState<AnnouncementRow[]>([]);
   const [tickets, setTickets] = useState<TicketRow[]>([]);
-  const [annForm, setAnnForm] = useState({ title: '', content: '', category: 'company', pinned: false });
+  const [departments, setDepartments] = useState<Array<{ id: number; name: string }>>([]);
+  const [annForm, setAnnForm] = useState({
+    title: '',
+    content: '',
+    category: 'company',
+    departmentId: '',
+    pinned: false,
+    sendEmail: true,
+  });
   const [tktForm, setTktForm] = useState({ category: 'HR Policy', subject: '', description: '', priority: 'medium' });
   const [replyText, setReplyText] = useState<Record<number, string>>({});
+  const [publishing, setPublishing] = useState(false);
+  const [broadcastingId, setBroadcastingId] = useState<number | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const load = async () => {
     const [a, t] = await Promise.all([apiFetch<AnnouncementRow[]>('/api/announcements'), apiFetch<TicketRow[]>('/api/tickets')]);
     setAnnouncements(a);
     setTickets(t);
+    if (hasPermission('communication', 'canCreate')) {
+      try {
+        const org = await apiFetch<{ departments: Array<{ id: number; name: string }> }>('/api/organization');
+        setDepartments(org.departments || []);
+      } catch {
+        // Optional department filter
+      }
+    }
   };
 
   useEffect(() => {
@@ -381,9 +400,49 @@ export const CommunicationModule: React.FC = () => {
 
   const publishAnn = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiFetch('/api/announcements', { method: 'POST', body: JSON.stringify(annForm) });
-    setAnnForm({ title: '', content: '', category: 'company', pinned: false });
-    load();
+    setPublishing(true);
+    setNotice(null);
+    try {
+      const res = await apiFetch<{
+        emailDelivery?: { attempted: number; sent: number; failed: number; status: string; detail: string } | null;
+      }>('/api/announcements', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: annForm.title,
+          content: annForm.content,
+          category: annForm.category,
+          departmentId: annForm.category === 'department' && annForm.departmentId ? Number(annForm.departmentId) : null,
+          pinned: annForm.pinned,
+          sendEmail: annForm.sendEmail,
+        }),
+      });
+      setAnnForm({ title: '', content: '', category: 'company', departmentId: '', pinned: false, sendEmail: true });
+      if (annForm.sendEmail && res.emailDelivery) {
+        setNotice(`Announcement published. ${res.emailDelivery.detail}`);
+      } else {
+        setNotice('Announcement published to HRMS portal.');
+      }
+      load();
+    } catch (err: unknown) {
+      setNotice(err instanceof Error ? err.message : 'Unable to publish announcement.');
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  const emailExistingAnnouncement = async (id: number) => {
+    setBroadcastingId(id);
+    setNotice(null);
+    try {
+      const res = await apiFetch<{
+        emailDelivery: { attempted: number; sent: number; failed: number; status: string; detail: string };
+      }>(`/api/announcements/${id}/notify`, { method: 'POST' });
+      setNotice(res.emailDelivery.detail);
+    } catch (err: unknown) {
+      setNotice(err instanceof Error ? err.message : 'Failed to send announcement emails.');
+    } finally {
+      setBroadcastingId(null);
+    }
   };
 
   const createTicket = async (e: React.FormEvent) => {
@@ -406,9 +465,18 @@ export const CommunicationModule: React.FC = () => {
       <div>
         <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">Communication & HR Helpdesk</h1>
         <p className="text-sm text-slate-500 dark:text-slate-400">
-          Company announcements, policy updates, and tracked internal HR/IT support tickets
+          Company announcements, policy updates emailed to employee Corporate / Office Mail IDs, and internal HR/IT support tickets
         </p>
       </div>
+
+      {notice && (
+        <div className="rounded-lg border border-indigo-200 dark:border-indigo-900 bg-indigo-50 dark:bg-indigo-950/40 px-4 py-2.5 text-xs text-indigo-800 dark:text-indigo-200 flex items-center justify-between gap-3">
+          <span>{notice}</span>
+          <button type="button" onClick={() => setNotice(null)} className="p-1 cursor-pointer">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       <div className="inline-flex gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
         <button type="button" onClick={() => setTab('announcements')} className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${tab === 'announcements' ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs' : 'text-slate-600 dark:text-slate-400'}`}>
@@ -422,18 +490,37 @@ export const CommunicationModule: React.FC = () => {
       {tab === 'announcements' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <div className="lg:col-span-8 space-y-3">
-            {announcements.map((a) => (
-              <div key={a.id} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5">
-                <div className="flex items-center gap-2 text-xs text-slate-500">
-                  <Megaphone className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-                  <span className="capitalize">{a.category}</span>
-                  {a.pinned && <span>· Pinned</span>}
-                  <span>· {a.publishedBy}</span>
-                </div>
-                <h3 className="mt-1.5 font-display text-base font-semibold text-slate-900 dark:text-white">{a.title}</h3>
-                <p className="mt-2 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">{a.content}</p>
+            {announcements.length === 0 ? (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center text-sm text-slate-500">
+                No announcements published yet.
               </div>
-            ))}
+            ) : (
+              announcements.map((a) => (
+                <div key={a.id} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs text-slate-500">
+                      <Megaphone className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                      <span className="capitalize">{a.category}</span>
+                      {a.pinned && <span>· Pinned</span>}
+                      <span>· {a.publishedBy}</span>
+                    </div>
+                    {hasPermission('communication', 'canCreate') && (
+                      <button
+                        type="button"
+                        disabled={broadcastingId === a.id}
+                        onClick={() => emailExistingAnnouncement(a.id)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-900/70 bg-indigo-50/70 dark:bg-indigo-950/40 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-950/70 cursor-pointer disabled:opacity-50"
+                      >
+                        <Mail className="w-3 h-3" />
+                        <span>{broadcastingId === a.id ? 'Emailing...' : 'Email Office IDs'}</span>
+                      </button>
+                    )}
+                  </div>
+                  <h3 className="mt-1.5 font-display text-base font-semibold text-slate-900 dark:text-white">{a.title}</h3>
+                  <p className="mt-2 text-sm text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-line">{a.content}</p>
+                </div>
+              ))
+            )}
           </div>
 
           {hasPermission('communication', 'canCreate') && (
@@ -441,17 +528,32 @@ export const CommunicationModule: React.FC = () => {
               <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-white">Publish Announcement</h3>
               <input required placeholder="Title" value={annForm.title} onChange={(e) => setAnnForm({ ...annForm, title: e.target.value })} className={INPUT_CLS} />
               <select value={annForm.category} onChange={(e) => setAnnForm({ ...annForm, category: e.target.value })} className={INPUT_CLS}>
-                <option value="company">Company</option>
-                <option value="department">Department</option>
+                <option value="company">Company-Wide</option>
+                <option value="department">Department Specific</option>
                 <option value="policy">Policy Update</option>
                 <option value="hr">HR Notice</option>
               </select>
+              {annForm.category === 'department' && departments.length > 0 && (
+                <select value={annForm.departmentId} onChange={(e) => setAnnForm({ ...annForm, departmentId: e.target.value })} className={INPUT_CLS}>
+                  <option value="">All Departments</option>
+                  {departments.map((d) => (
+                    <option key={d.id} value={d.id}>{d.name}</option>
+                  ))}
+                </select>
+              )}
               <textarea required rows={4} placeholder="Announcement details..." value={annForm.content} onChange={(e) => setAnnForm({ ...annForm, content: e.target.value })} className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 p-3 text-sm" />
-              <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+              <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer">
                 <input type="checkbox" checked={annForm.pinned} onChange={(e) => setAnnForm({ ...annForm, pinned: e.target.checked })} />
                 <span>Pin to top of dashboard</span>
               </label>
-              <button type="submit" className="w-full h-10 rounded-lg bg-indigo-600 text-white text-xs font-medium cursor-pointer">Publish</button>
+              <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input type="checkbox" checked={annForm.sendEmail} onChange={(e) => setAnnForm({ ...annForm, sendEmail: e.target.checked })} className="mt-0.5" />
+                <span>Email to employees&apos; Corporate / Office Email IDs (never personal email)</span>
+              </label>
+              <button type="submit" disabled={publishing} className="w-full h-10 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60">
+                <Mail className="w-3.5 h-3.5" />
+                <span>{publishing ? 'Publishing & Sending...' : annForm.sendEmail ? 'Publish & Email Staff' : 'Publish Only'}</span>
+              </button>
             </form>
           )}
         </div>

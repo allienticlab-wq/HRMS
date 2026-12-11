@@ -24,6 +24,11 @@ import {
 } from '../db/schema.ts';
 import { AuthRequest, logAudit, requireAuth, requirePermission } from '../middleware/auth.ts';
 import { isAdminPortalRole } from '../lib/rbac.ts';
+import {
+  broadcastAnnouncementToOfficeEmails,
+  broadcastHolidayToOfficeEmails,
+  notifyEmployeeOfficeChange,
+} from '../services/hrNotifications.ts';
 
 export const operationsRouter = Router();
 
@@ -210,8 +215,27 @@ operationsRouter.post('/attendance/:id/approve-correction', requireAuth, require
       })
       .where(eq(attendanceLogs.id, id))
       .returning();
+    if (!updated) return res.status(404).json({ error: 'Attendance log not found.' });
+
     await logAudit({ req, action: `ATTENDANCE_CORRECTION_${decision.toUpperCase()}`, module: 'attendance', resourceId: id });
-    return res.json(updated);
+
+    const [emp] = await db.select().from(employees).where(eq(employees.id, updated.employeeId)).limit(1);
+    const emailDelivery = emp
+      ? await notifyEmployeeOfficeChange({
+          employee: emp,
+          eyebrow: 'Attendance Update',
+          title: `Attendance Correction ${decision === 'approved' ? 'Approved' : 'Rejected'} (${updated.date})`,
+          summary: `Your attendance regularization request for ${updated.date} was ${decision} by ${req.authUser!.fullName}.`,
+          changes: [
+            { label: 'Date', value: updated.date },
+            { label: 'Decision', value: decision.toUpperCase() },
+            { label: 'Reviewed By', value: req.authUser!.fullName },
+          ],
+          inAppType: decision === 'approved' ? 'success' : 'alert',
+        })
+      : null;
+
+    return res.json({ ...updated, emailDelivery });
   } catch {
     return res.status(500).json({ error: 'Failed to process correction.' });
   }
@@ -349,6 +373,10 @@ operationsRouter.post('/leaves/requests/:id/decision', requireAuth, async (req: 
       return res.status(403).json({ error: 'Not authorized to approve or reject leave requests.' });
     }
 
+    const [targetEmp] = await db.select().from(employees).where(eq(employees.id, lr.employeeId)).limit(1);
+    const [lt] = await db.select().from(leaveTypes).where(eq(leaveTypes.id, lr.leaveTypeId)).limit(1);
+    const leaveLabel = lt?.name || 'Leave';
+
     if (decision === 'reject') {
       const [updated] = await db
         .update(leaveRequests)
@@ -360,7 +388,24 @@ operationsRouter.post('/leaves/requests/:id/decision', requireAuth, async (req: 
         .set({ pending: sql`GREATEST(0, ${leaveBalances.pending} - ${lr.days})` })
         .where(and(eq(leaveBalances.employeeId, lr.employeeId), eq(leaveBalances.leaveTypeId, lr.leaveTypeId)));
       await logAudit({ req, action: 'LEAVE_REJECTED', module: 'leaves', resourceId: id });
-      return res.json(updated);
+
+      const emailDelivery = targetEmp
+        ? await notifyEmployeeOfficeChange({
+            employee: targetEmp,
+            eyebrow: 'Leave Request Update',
+            title: `${leaveLabel} Request Rejected (${lr.startDate} to ${lr.endDate})`,
+            summary: `Your ${leaveLabel} request was declined by ${req.authUser!.fullName}.`,
+            changes: [
+              { label: 'Leave Type', value: leaveLabel },
+              { label: 'Dates', value: `${lr.startDate} to ${lr.endDate} (${lr.days} day(s))` },
+              { label: 'Status', value: 'REJECTED' },
+              ...(updated.rejectionReason ? [{ label: 'Remarks', value: updated.rejectionReason }] : []),
+            ],
+            inAppType: 'alert',
+          })
+        : null;
+
+      return res.json({ ...updated, emailDelivery });
     }
 
     // Multi-level approval: Manager moves pending_manager -> pending_hr; HR/Super Admin approves directly
@@ -391,7 +436,29 @@ operationsRouter.post('/leaves/requests/:id/decision', requireAuth, async (req: 
     }
 
     await logAudit({ req, action: `LEAVE_${nextStatus.toUpperCase()}`, module: 'leaves', resourceId: id });
-    return res.json(updated);
+
+    const emailDelivery = targetEmp
+      ? await notifyEmployeeOfficeChange({
+          employee: targetEmp,
+          eyebrow: 'Leave Request Update',
+          title:
+            nextStatus === 'approved'
+              ? `${leaveLabel} Request Approved (${lr.startDate} to ${lr.endDate})`
+              : `${leaveLabel} Approved by Manager — Pending HR Review`,
+          summary:
+            nextStatus === 'approved'
+              ? `Your ${leaveLabel} request has been approved by ${req.authUser!.fullName}.`
+              : `Your ${leaveLabel} request has been approved by ${req.authUser!.fullName} and forwarded to HR for final approval.`,
+          changes: [
+            { label: 'Leave Type', value: leaveLabel },
+            { label: 'Dates', value: `${lr.startDate} to ${lr.endDate} (${lr.days} day(s))` },
+            { label: 'Status', value: nextStatus.replace('_', ' ').toUpperCase() },
+          ],
+          inAppType: nextStatus === 'approved' ? 'success' : 'info',
+        })
+      : null;
+
+    return res.json({ ...updated, emailDelivery });
   } catch {
     return res.status(500).json({ error: 'Failed to process leave decision.' });
   }
@@ -399,12 +466,30 @@ operationsRouter.post('/leaves/requests/:id/decision', requireAuth, async (req: 
 
 operationsRouter.post('/leaves/holidays', requireAuth, requirePermission('leaves', 'canEdit'), async (req: AuthRequest, res) => {
   try {
-    const schema = z.object({ name: z.string().min(2), date: z.string().min(8), type: z.enum(['national', 'regional', 'optional']).default('national') });
+    const schema = z.object({
+      name: z.string().min(2),
+      date: z.string().min(8),
+      type: z.enum(['national', 'regional', 'optional']).default('national'),
+      sendEmail: z.boolean().optional().default(true),
+    });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Holiday name and date required.' });
     const year = Number(parsed.data.date.slice(0, 4)) || new Date().getFullYear();
-    const [created] = await db.insert(holidays).values({ ...parsed.data, year }).returning();
-    return res.status(201).json(created);
+    const [created] = await db
+      .insert(holidays)
+      .values({ name: parsed.data.name, date: parsed.data.date, type: parsed.data.type, year })
+      .returning();
+
+    const emailDelivery = parsed.data.sendEmail
+      ? await broadcastHolidayToOfficeEmails({
+          name: created.name,
+          date: created.date,
+          type: created.type,
+          publishedBy: `${req.authUser!.fullName} (${req.authUser!.role})`,
+        })
+      : null;
+
+    return res.status(201).json({ ...created, emailDelivery });
   } catch {
     return res.status(500).json({ error: 'Failed to add holiday.' });
   }
@@ -473,8 +558,28 @@ operationsRouter.post('/expenses/:id/decision', requireAuth, requirePermission('
       return res.status(400).json({ error: 'Invalid expense action.' });
     }
     const [updated] = await db.update(expenses).set(updates).where(eq(expenses.id, id)).returning();
+    if (!updated) return res.status(404).json({ error: 'Expense claim not found.' });
     await logAudit({ req, action: `EXPENSE_${action.toUpperCase()}`, module: 'expenses', resourceId: id });
-    return res.json(updated);
+
+    const [emp] = await db.select().from(employees).where(eq(employees.id, updated.employeeId)).limit(1);
+    const statusLabel = updated.status.replace(/_/g, ' ').toUpperCase();
+    const emailDelivery = emp
+      ? await notifyEmployeeOfficeChange({
+          employee: emp,
+          eyebrow: 'Expense Reimbursement Update',
+          title: `Expense Claim ${statusLabel}: ${updated.title}`,
+          summary: `Your expense claim "${updated.title}" has been updated to ${statusLabel} by ${req.authUser!.fullName}.`,
+          changes: [
+            { label: 'Claim Title', value: updated.title },
+            { label: 'Amount', value: `${updated.currency} ${updated.amount}` },
+            { label: 'Status', value: statusLabel },
+            ...(updated.rejectionReason ? [{ label: 'Remarks', value: updated.rejectionReason }] : []),
+          ],
+          inAppType: action === 'reject' ? 'alert' : 'success',
+        })
+      : null;
+
+    return res.json({ ...updated, emailDelivery });
   } catch {
     return res.status(500).json({ error: 'Failed to update expense.' });
   }
@@ -744,21 +849,90 @@ operationsRouter.get('/announcements', requireAuth, async (_req, res) => {
 operationsRouter.post('/announcements', requireAuth, requirePermission('communication', 'canCreate'), async (req: AuthRequest, res) => {
   try {
     const schema = z.object({
-      title: z.string().min(3),
-      content: z.string().min(5),
+      title: z.string().min(3).max(200),
+      content: z.string().min(5).max(5000),
       category: z.enum(['company', 'department', 'policy', 'hr']).default('company'),
+      departmentId: z.number().int().nullable().optional(),
       pinned: z.boolean().default(false),
+      sendEmail: z.boolean().optional().default(true),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Title and content are required.' });
+
+    const publishedBy = `${req.authUser!.fullName} (${req.authUser!.role})`;
+    const targetDeptId = parsed.data.category === 'department' ? (parsed.data.departmentId ?? null) : null;
+
     const [created] = await db
       .insert(announcements)
-      .values({ ...parsed.data, publishedBy: `${req.authUser!.fullName} (${req.authUser!.role})` })
+      .values({
+        title: parsed.data.title.trim(),
+        content: parsed.data.content.trim(),
+        category: parsed.data.category,
+        departmentId: targetDeptId,
+        pinned: parsed.data.pinned,
+        publishedBy,
+      })
       .returning();
-    await logAudit({ req, action: 'ANNOUNCEMENT_PUBLISHED', module: 'communication', resourceId: created.id });
-    return res.status(201).json(created);
-  } catch {
+
+    const emailDelivery = parsed.data.sendEmail
+      ? await broadcastAnnouncementToOfficeEmails({
+          title: created.title,
+          content: created.content,
+          category: created.category,
+          departmentId: created.departmentId,
+          publishedBy: created.publishedBy,
+          pinned: created.pinned,
+        })
+      : null;
+
+    await logAudit({
+      req,
+      action: 'ANNOUNCEMENT_PUBLISHED',
+      module: 'communication',
+      resourceId: created.id,
+      details: {
+        category: created.category,
+        departmentId: created.departmentId,
+        emailSentCount: emailDelivery?.sent ?? 0,
+        emailStatus: emailDelivery?.status ?? 'skipped',
+      },
+    });
+    return res.status(201).json({ ...created, emailDelivery });
+  } catch (err) {
+    console.error('Publish announcement error:', err);
     return res.status(500).json({ error: 'Failed to publish announcement.' });
+  }
+});
+
+operationsRouter.post('/announcements/:id/notify', requireAuth, requirePermission('communication', 'canCreate'), async (req: AuthRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid announcement ID.' });
+
+    const [ann] = await db.select().from(announcements).where(eq(announcements.id, id)).limit(1);
+    if (!ann) return res.status(404).json({ error: 'Announcement not found.' });
+
+    const emailDelivery = await broadcastAnnouncementToOfficeEmails({
+      title: ann.title,
+      content: ann.content,
+      category: ann.category,
+      departmentId: ann.departmentId,
+      publishedBy: ann.publishedBy,
+      pinned: ann.pinned,
+    });
+
+    await logAudit({
+      req,
+      action: 'ANNOUNCEMENT_EMAILED',
+      module: 'communication',
+      resourceId: ann.id,
+      details: { emailSentCount: emailDelivery.sent, emailStatus: emailDelivery.status },
+    });
+
+    return res.json({ announcementId: ann.id, emailDelivery });
+  } catch (err) {
+    console.error('Announcement email broadcast error:', err);
+    return res.status(500).json({ error: 'Failed to email announcement to employees.' });
   }
 });
 
@@ -828,7 +1002,30 @@ operationsRouter.post('/tickets/:id/reply', requireAuth, async (req: AuthRequest
       })
       .where(eq(supportTickets.id, id))
       .returning();
-    return res.json(updated);
+
+    // Notify employee's Corporate / Office Email ID when HR/Admin updates or replies to their ticket
+    let emailDelivery = null;
+    if (req.authUser!.employeeId !== existing.employeeId) {
+      const [emp] = await db.select().from(employees).where(eq(employees.id, existing.employeeId)).limit(1);
+      if (emp) {
+        emailDelivery = await notifyEmployeeOfficeChange({
+          employee: emp,
+          eyebrow: 'HR / IT Support Ticket Update',
+          title: `Ticket ${updated.ticketNumber}: ${updated.subject}`,
+          summary: message
+            ? `${req.authUser!.fullName} replied to your support ticket: "${message.slice(0, 240)}"`
+            : `Your support ticket status was updated to ${updated.status.replace('_', ' ').toUpperCase()} by ${req.authUser!.fullName}.`,
+          changes: [
+            { label: 'Ticket Number', value: updated.ticketNumber },
+            { label: 'Status', value: updated.status.replace('_', ' ').toUpperCase() },
+            { label: 'Updated By', value: req.authUser!.fullName },
+          ],
+          inAppType: updated.status === 'resolved' ? 'success' : 'info',
+        });
+      }
+    }
+
+    return res.json({ ...updated, emailDelivery });
   } catch {
     return res.status(500).json({ error: 'Failed to update ticket.' });
   }

@@ -1,5 +1,8 @@
 import { Router } from 'express';
-import { and, count, desc, eq, gte, inArray } from 'drizzle-orm';
+import { and, count, desc, eq, gte, inArray, ne } from 'drizzle-orm';
+import fs from 'fs';
+import path from 'path';
+import multer from 'multer';
 import { z } from 'zod';
 import { db } from '../db/index.ts';
 import {
@@ -9,6 +12,7 @@ import {
   branches,
   departments,
   designations,
+  documents,
   employees,
   expenses,
   holidays,
@@ -29,6 +33,160 @@ import {
 import { encryptSensitive, generateOpaqueToken, maskBankAccount, maskPan } from '../lib/crypto.ts';
 import { AuthRequest, logAudit, requireAuth, requirePermission } from '../middleware/auth.ts';
 import { isAdminPortalRole } from '../lib/rbac.ts';
+import { sendTransactionalEmail } from '../services/mailer.ts';
+import { getWhitelabelConfig } from '../services/whitelabel.ts';
+import { notifyEmployeeOfficeChange, OfficeChangeItem } from '../services/hrNotifications.ts';
+
+const ONBOARD_UPLOAD_ROOT = path.resolve(process.cwd(), 'storage', 'uploads');
+fs.mkdirSync(ONBOARD_UPLOAD_ROOT, { recursive: true });
+
+const ONBOARD_ALLOWED_MIMES = new Set([
+  'application/pdf',
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'text/plain',
+  'text/csv',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+]);
+
+const onboardUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, ONBOARD_UPLOAD_ROOT),
+    filename: (_req, file, cb) => {
+      const safeExt = path.extname(file.originalname).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 10);
+      cb(null, `onboard-${Date.now()}-${Math.random().toString(36).slice(2, 10)}${safeExt}`);
+    },
+  }),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (ONBOARD_ALLOWED_MIMES.has(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Unsupported file type. Allowed: PDF, PNG, JPG, WEBP, DOC, DOCX, TXT, CSV, XLSX.'));
+    }
+  },
+});
+
+const INVITE_TOKEN_RE = /^[A-Za-z0-9_-]{16,80}$/;
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function resolvePublicBaseUrl(req: AuthRequest): Promise<string> {
+  const whitelabel = await getWhitelabelConfig();
+  const configured = (whitelabel.primaryDomain || process.env.PRIMARY_DOMAIN || process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (configured && /^https?:\/\//i.test(configured)) {
+    return configured;
+  }
+  const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'https';
+  const host = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || 'hr.xperiserv.in';
+  return `${proto}://${host}`;
+}
+
+async function dispatchOnboardingInviteEmail(params: {
+  candidateName: string;
+  inviteEmail: string;
+  inviteUrl: string;
+  dateOfJoining?: string;
+}) {
+  const brand = await getWhitelabelConfig();
+  const safeName = escapeHtml(params.candidateName);
+  const safeCompany = escapeHtml(brand.companyName || 'Allientic Lab Technologies');
+  const safeBrand = escapeHtml(brand.brandName || 'Allientic HRMS');
+  const safeUrl = escapeHtml(params.inviteUrl);
+  const safeDoj = params.dateOfJoining ? escapeHtml(params.dateOfJoining) : '';
+
+  const subject = `Action Required: Complete Your Onboarding — ${brand.companyName || 'Allientic Lab Technologies'}`;
+  const text = [
+    `Hello ${params.candidateName},`,
+    '',
+    `Welcome to ${brand.companyName || 'Allientic Lab Technologies'}!`,
+    'Please complete your employee onboarding details (personal information, bank account & PAN setup, and KYC documents) using your secure link below:',
+    '',
+    params.inviteUrl,
+    '',
+    params.dateOfJoining ? `Expected Date of Joining: ${params.dateOfJoining}` : '',
+    'You can save your progress as a draft and return to the same link anytime until you submit.',
+    '',
+    `Regards,`,
+    `${brand.brandName || 'Allientic HRMS'} · ${brand.companyName || 'Allientic Lab Technologies'}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; color: #0f172a; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px;">
+      <p style="font-size: 12px; font-weight: 600; color: #4f46e5; text-transform: uppercase; letter-spacing: 0.06em; margin: 0 0 8px;">${safeBrand}</p>
+      <h2 style="font-size: 20px; margin: 0 0 12px; color: #0f172a;">Welcome to ${safeCompany}, ${safeName}!</h2>
+      <p style="font-size: 14px; line-height: 1.6; color: #334155; margin: 0 0 16px;">
+        Your onboarding workspace is ready. Please use the secure link below to submit your personal details, bank account &amp; PAN information, and required KYC documents.
+      </p>
+      ${safeDoj ? `<p style="font-size: 13px; color: #475569; margin: 0 0 18px;"><strong>Expected Date of Joining:</strong> ${safeDoj}</p>` : ''}
+      <div style="margin: 24px 0;">
+        <a href="${safeUrl}" style="display: inline-block; padding: 12px 22px; background: #4f46e5; color: #ffffff; text-decoration: none; border-radius: 8px; font-size: 14px; font-weight: 600;">
+          Complete Onboarding Form
+        </a>
+      </div>
+      <p style="font-size: 12px; color: #64748b; line-height: 1.5; margin: 0 0 8px;">
+        Or copy and open this link in your browser:<br />
+        <a href="${safeUrl}" style="color: #4f46e5; word-break: break-all;">${safeUrl}</a>
+      </p>
+      <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 20px 0;" />
+      <p style="font-size: 11px; color: #94a3b8; margin: 0;">
+        This link is private and intended exclusively for ${escapeHtml(params.inviteEmail)}. All bank &amp; PAN details are encrypted with AES-256-GCM.
+      </p>
+    </div>
+  `;
+
+  return sendTransactionalEmail({
+    to: params.inviteEmail,
+    subject,
+    text,
+    html,
+  });
+}
+
+function mergeEncryptedOnboardingDraft(
+  existingRaw: Record<string, unknown>,
+  incomingRaw: Record<string, unknown>
+): Record<string, unknown> {
+  const existingDraft = { ...(existingRaw || {}) };
+  const incoming = { ...(incomingRaw || {}) };
+
+  if (typeof incoming.panNumber === 'string' && incoming.panNumber.trim().length >= 5) {
+    const normalizedPan = incoming.panNumber.trim().toUpperCase();
+    existingDraft.panMasked = maskPan(normalizedPan);
+    existingDraft.panEnc = encryptSensitive(normalizedPan);
+  }
+  delete incoming.panNumber;
+  delete incoming.panEnc;
+
+  if (typeof incoming.bankAccountNumber === 'string' && incoming.bankAccountNumber.trim().length >= 6) {
+    const normalizedAcct = incoming.bankAccountNumber.trim().replace(/\s+/g, '');
+    existingDraft.bankAccountMasked = maskBankAccount(normalizedAcct);
+    existingDraft.bankAccountEnc = encryptSensitive(normalizedAcct);
+  }
+  delete incoming.bankAccountNumber;
+  delete incoming.bankAccountEnc;
+  delete incoming.confirmBankAccountNumber;
+  delete incoming.hasEncryptedPan;
+  delete incoming.hasEncryptedBank;
+
+  if (typeof incoming.ifscCode === 'string' && incoming.ifscCode.trim()) {
+    incoming.ifscCode = incoming.ifscCode.trim().toUpperCase();
+  }
+
+  return { ...existingDraft, ...incoming };
+}
 
 export const coreHrRouter = Router();
 
@@ -345,7 +503,7 @@ coreHrRouter.post('/employees', requireAuth, requirePermission('employees', 'can
         firstName: data.firstName.trim(),
         lastName: data.lastName.trim(),
         workEmail: data.workEmail.toLowerCase().trim(),
-        personalEmail: data.personalEmail || null,
+        personalEmail: data.personalEmail ? data.personalEmail.toLowerCase().trim() : null,
         phone: data.phone || null,
         dateOfBirth: data.dateOfBirth || null,
         gender: data.gender || null,
@@ -396,19 +554,45 @@ coreHrRouter.post('/employees', requireAuth, requirePermission('employees', 'can
       module: 'employees',
       resourceType: 'employee',
       resourceId: created.id,
-      details: { employeeCode: created.employeeCode, workEmail: created.workEmail },
+      details: {
+        employeeCode: created.employeeCode,
+        workEmail: created.workEmail,
+        personalEmail: created.personalEmail,
+      },
     });
 
-    return res.status(201).json({ ...created, panEnc: undefined, bankAccountEnc: undefined });
+    const shouldNotify = (req.body as Record<string, unknown>)?.notifyByEmail !== false;
+    const emailDelivery = shouldNotify
+      ? await notifyEmployeeOfficeChange({
+          employee: created,
+          eyebrow: 'Corporate Email Assigned',
+          title: 'Welcome to Allientic HRMS — Corporate Email Activated',
+          summary:
+            'Your employee profile has been created and your official Corporate / Office Email ID has been assigned in HRMS. All company announcements and official HR updates will be delivered to this office email ID.',
+          changes: [
+            { label: 'Employee ID', value: created.employeeCode },
+            { label: 'Corporate / Office Email ID', value: created.workEmail },
+            { label: 'Date of Joining', value: created.dateOfJoining },
+            { label: 'Employment Type', value: created.employmentType },
+          ],
+          inAppType: 'success',
+        })
+      : null;
+
+    return res.status(201).json({ ...created, panEnc: undefined, bankAccountEnc: undefined, emailDelivery });
   } catch (err: unknown) {
     console.error('Create employee error:', err);
-    return res.status(400).json({ error: 'Unable to create employee. Ensure work email is unique.' });
+    return res.status(400).json({ error: 'Unable to create employee. Ensure Corporate / Office Email ID is unique.' });
   }
 });
 
 coreHrRouter.put('/employees/:id', requireAuth, async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ error: 'Invalid employee ID.' });
+    }
+
     const isSelf = req.authUser!.employeeId === id;
     const isAdmin = isAdminPortalRole(req.authUser!.role);
 
@@ -416,13 +600,15 @@ coreHrRouter.put('/employees/:id', requireAuth, async (req: AuthRequest, res) =>
       return res.status(403).json({ error: 'You may only edit your own profile.' });
     }
 
+    const [existing] = await db.select().from(employees).where(eq(employees.id, id)).limit(1);
+    if (!existing) return res.status(404).json({ error: 'Employee not found.' });
+
     const body = req.body as Record<string, unknown>;
     const updates: Record<string, unknown> = { updatedAt: new Date() };
 
-    // Fields any employee can update on their own profile
+    // Fields any employee can update on their own profile (personal email stays separate from corporate email)
     const selfFields = [
       'phone',
-      'personalEmail',
       'currentAddress',
       'permanentAddress',
       'emergencyContactName',
@@ -436,12 +622,27 @@ coreHrRouter.put('/employees/:id', requireAuth, async (req: AuthRequest, res) =>
       if (body[f] !== undefined) updates[f] = body[f];
     }
 
+    if (body.personalEmail !== undefined) {
+      const rawPersonal = typeof body.personalEmail === 'string' ? body.personalEmail.trim().toLowerCase() : '';
+      if (rawPersonal === '') {
+        updates.personalEmail = null;
+      } else {
+        const emailCheck = z.string().email().max(160).safeParse(rawPersonal);
+        if (!emailCheck.success) {
+          return res.status(400).json({ error: 'Enter a valid Personal Email ID.' });
+        }
+        updates.personalEmail = rawPersonal;
+      }
+    }
+
     if (body.dpdpConsentGiven === true) {
       updates.dpdpConsentGiven = true;
       updates.dpdpConsentAt = new Date();
     }
 
-    // Admin-only fields
+    let nextWorkEmail: string | null = null;
+
+    // Admin-only fields (including assigning/updating Corporate / Office Email ID)
     if (isAdmin) {
       const adminFields = [
         'firstName',
@@ -461,6 +662,37 @@ coreHrRouter.put('/employees/:id', requireAuth, async (req: AuthRequest, res) =>
       for (const f of adminFields) {
         if (body[f] !== undefined) updates[f] = body[f];
       }
+
+      if (typeof body.workEmail === 'string') {
+        const normalizedWork = body.workEmail.trim().toLowerCase();
+        const emailCheck = z.string().email().max(160).safeParse(normalizedWork);
+        if (!emailCheck.success) {
+          return res.status(400).json({ error: 'Enter a valid Corporate / Office Email ID.' });
+        }
+        if (normalizedWork !== existing.workEmail.toLowerCase()) {
+          const [dupEmp] = await db
+            .select({ id: employees.id })
+            .from(employees)
+            .where(and(eq(employees.workEmail, normalizedWork), ne(employees.id, id)))
+            .limit(1);
+          if (dupEmp) {
+            return res.status(409).json({ error: 'That Corporate / Office Email ID is already assigned to another employee.' });
+          }
+          if (existing.userId) {
+            const [dupUser] = await db
+              .select({ id: users.id })
+              .from(users)
+              .where(and(eq(users.email, normalizedWork), ne(users.id, existing.userId)))
+              .limit(1);
+            if (dupUser) {
+              return res.status(409).json({ error: 'That Corporate / Office Email ID is already linked to another portal login account.' });
+            }
+          }
+          updates.workEmail = normalizedWork;
+          nextWorkEmail = normalizedWork;
+        }
+      }
+
       if (typeof body.panNumber === 'string' && body.panNumber.trim().length >= 5) {
         updates.panMasked = maskPan(body.panNumber);
         updates.panEnc = encryptSensitive(body.panNumber.toUpperCase());
@@ -471,7 +703,18 @@ coreHrRouter.put('/employees/:id', requireAuth, async (req: AuthRequest, res) =>
       }
     }
 
-    const [updated] = await db.update(employees).set(updates).where(eq(employees.id, id)).returning();
+    const updated = await db.transaction(async (tx) => {
+      const [row] = await tx.update(employees).set(updates).where(eq(employees.id, id)).returning();
+      // Keep linked portal login account synced when Corporate / Office Email ID is reassigned
+      if (row && nextWorkEmail && existing.userId) {
+        await tx
+          .update(users)
+          .set({ email: nextWorkEmail, updatedAt: new Date() })
+          .where(eq(users.id, existing.userId));
+      }
+      return row;
+    });
+
     if (!updated) return res.status(404).json({ error: 'Employee not found.' });
 
     await logAudit({
@@ -480,10 +723,71 @@ coreHrRouter.put('/employees/:id', requireAuth, async (req: AuthRequest, res) =>
       module: 'employees',
       resourceType: 'employee',
       resourceId: id,
-      details: { updatedFields: Object.keys(updates) },
+      details: {
+        updatedFields: Object.keys(updates),
+        ...(nextWorkEmail ? { previousWorkEmail: existing.workEmail, workEmail: nextWorkEmail } : {}),
+      },
     });
 
-    return res.json({ ...updated, panEnc: undefined, bankAccountEnc: undefined });
+    // Notify the employee's Corporate / Office Email ID when Admin/HR updates official employment details
+    let emailDelivery = null;
+    if (isAdmin && body.notifyByEmail !== false) {
+      const changes: OfficeChangeItem[] = [];
+      if (nextWorkEmail) {
+        changes.push({ label: 'Corporate / Office Email ID', value: `${existing.workEmail} → ${updated.workEmail}` });
+      }
+      if (updates.departmentId !== undefined && updates.departmentId !== existing.departmentId) {
+        const [dept] = updated.departmentId
+          ? await db.select({ name: departments.name }).from(departments).where(eq(departments.id, updated.departmentId)).limit(1)
+          : [];
+        changes.push({ label: 'Department', value: dept?.name || 'Unassigned' });
+      }
+      if (updates.designationId !== undefined && updates.designationId !== existing.designationId) {
+        const [desig] = updated.designationId
+          ? await db.select({ title: designations.title }).from(designations).where(eq(designations.id, updated.designationId)).limit(1)
+          : [];
+        changes.push({ label: 'Designation', value: desig?.title || 'Unassigned' });
+      }
+      if (updates.branchId !== undefined && updates.branchId !== existing.branchId) {
+        const [br] = updated.branchId
+          ? await db.select({ name: branches.name }).from(branches).where(eq(branches.id, updated.branchId)).limit(1)
+          : [];
+        changes.push({ label: 'Branch / Location', value: br?.name || 'Unassigned' });
+      }
+      if (updates.shiftId !== undefined && updates.shiftId !== existing.shiftId) {
+        const [sh] = updated.shiftId
+          ? await db.select({ name: shifts.name, startTime: shifts.startTime, endTime: shifts.endTime }).from(shifts).where(eq(shifts.id, updated.shiftId)).limit(1)
+          : [];
+        changes.push({ label: 'Shift Schedule', value: sh ? `${sh.name} (${sh.startTime}–${sh.endTime})` : 'Unassigned' });
+      }
+      if (updates.employmentType !== undefined && updates.employmentType !== existing.employmentType) {
+        changes.push({ label: 'Employment Type', value: String(updated.employmentType) });
+      }
+      if (updates.status !== undefined && updates.status !== existing.status) {
+        changes.push({ label: 'Employment Status', value: String(updated.status).toUpperCase() });
+      }
+      if (updates.annualCtc !== undefined && updates.annualCtc !== existing.annualCtc) {
+        changes.push({ label: 'Compensation', value: 'Updated in HRMS (view details in Employee Portal)' });
+      }
+      if (updates.bankName !== undefined || updates.bankAccountMasked !== undefined || updates.ifscCode !== undefined) {
+        changes.push({ label: 'Payroll Bank Details', value: 'Updated by HR (masked in Employee Portal)' });
+      }
+
+      if (changes.length > 0) {
+        emailDelivery = await notifyEmployeeOfficeChange({
+          employee: updated,
+          eyebrow: nextWorkEmail ? 'Corporate Email & Profile Update' : 'Employee Profile Update',
+          title: nextWorkEmail
+            ? 'Your Corporate / Office Email ID & HRMS Profile Were Updated'
+            : 'Updates Made to Your HRMS Employee Profile',
+          summary: `HR (${req.authUser!.fullName}) has updated your official employment record in Allientic HRMS. Please review the changes below.`,
+          changes,
+          inAppType: 'info',
+        });
+      }
+    }
+
+    return res.json({ ...updated, panEnc: undefined, bankAccountEnc: undefined, emailDelivery });
   } catch (err) {
     console.error('Update employee error:', err);
     return res.status(500).json({ error: 'Failed to update employee profile.' });
@@ -700,6 +1004,7 @@ coreHrRouter.post('/onboarding', requireAuth, requirePermission('onboarding', 'c
       managerId: z.number().int().nullable().optional(),
       dateOfJoining: z.string().optional(),
       draftData: z.record(z.string(), z.unknown()).optional(),
+      sendEmail: z.boolean().optional().default(true),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Candidate name and valid email are required.' });
@@ -719,7 +1024,7 @@ coreHrRouter.post('/onboarding', requireAuth, requirePermission('onboarding', 'c
         departmentId: parsed.data.departmentId ?? null,
         designationId: parsed.data.designationId ?? null,
         managerId: parsed.data.managerId ?? null,
-        status: 'in_progress',
+        status: parsed.data.sendEmail ? 'invited' : 'in_progress',
         currentStep: 1,
         draftData: initialDraft,
         checklist: [
@@ -732,18 +1037,294 @@ coreHrRouter.post('/onboarding', requireAuth, requirePermission('onboarding', 'c
       })
       .returning();
 
+    const baseUrl = await resolvePublicBaseUrl(req);
+    const inviteUrl = `${baseUrl}/onboard/${created.inviteToken}`;
+
+    let emailDelivery: { delivered: boolean; status: string; detail: string } = {
+      delivered: false,
+      status: 'skipped',
+      detail: 'Email dispatch skipped.',
+    };
+
+    if (parsed.data.sendEmail) {
+      emailDelivery = await dispatchOnboardingInviteEmail({
+        candidateName: created.candidateName,
+        inviteEmail: created.inviteEmail,
+        inviteUrl,
+        dateOfJoining: String(initialDraft.dateOfJoining || ''),
+      });
+    }
+
     await logAudit({
       req,
       action: 'ONBOARDING_INVITED',
       module: 'onboarding',
       resourceId: created.id,
-      details: { candidateName: created.candidateName, inviteEmail: created.inviteEmail },
+      details: {
+        candidateName: created.candidateName,
+        inviteEmail: created.inviteEmail,
+        emailStatus: emailDelivery.status,
+      },
     });
 
-    return res.status(201).json(sanitizeOnboardingRecord(created));
-  } catch {
+    return res.status(201).json({
+      ...sanitizeOnboardingRecord(created),
+      inviteUrl,
+      emailDelivery,
+    });
+  } catch (err) {
+    console.error('Create onboarding error:', err);
     return res.status(500).json({ error: 'Failed to create onboarding record.' });
   }
+});
+
+coreHrRouter.post('/onboarding/:id/resend-invite', requireAuth, requirePermission('onboarding', 'canEdit'), async (req: AuthRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid onboarding ID.' });
+
+    const [rec] = await db.select().from(onboardingRecords).where(eq(onboardingRecords.id, id)).limit(1);
+    if (!rec) return res.status(404).json({ error: 'Onboarding record not found.' });
+
+    const baseUrl = await resolvePublicBaseUrl(req);
+    const inviteUrl = `${baseUrl}/onboard/${rec.inviteToken}`;
+    const draft = (rec.draftData || {}) as Record<string, unknown>;
+
+    const emailDelivery = await dispatchOnboardingInviteEmail({
+      candidateName: rec.candidateName,
+      inviteEmail: rec.inviteEmail,
+      inviteUrl,
+      dateOfJoining: typeof draft.dateOfJoining === 'string' ? draft.dateOfJoining : undefined,
+    });
+
+    await logAudit({
+      req,
+      action: 'ONBOARDING_INVITE_RESENT',
+      module: 'onboarding',
+      resourceId: rec.id,
+      details: { inviteEmail: rec.inviteEmail, emailStatus: emailDelivery.status },
+    });
+
+    return res.json({ inviteUrl, emailDelivery });
+  } catch (err) {
+    console.error('Resend onboarding invite error:', err);
+    return res.status(500).json({ error: 'Failed to resend onboarding invitation.' });
+  }
+});
+
+// Public token-gated candidate self-onboarding routes (no login required, protected by unguessable 144-bit token)
+coreHrRouter.get('/onboarding/invite/:token', async (req, res) => {
+  try {
+    const token = String(req.params.token || '').trim();
+    if (!INVITE_TOKEN_RE.test(token)) {
+      return res.status(404).json({ error: 'Invalid or expired onboarding link.' });
+    }
+
+    const [rec] = await db
+      .select()
+      .from(onboardingRecords)
+      .where(eq(onboardingRecords.inviteToken, token))
+      .limit(1);
+
+    if (!rec) {
+      return res.status(404).json({ error: 'This onboarding link is invalid or no longer active.' });
+    }
+
+    // Mark email verified on first visit from the invite link
+    let activeRec = rec;
+    if (!rec.emailVerified) {
+      const [updated] = await db
+        .update(onboardingRecords)
+        .set({
+          emailVerified: true,
+          status: rec.status === 'invited' ? 'in_progress' : rec.status,
+          updatedAt: new Date(),
+        })
+        .where(eq(onboardingRecords.id, rec.id))
+        .returning();
+      if (updated) activeRec = updated;
+    }
+
+    const [deptList, desigList, whitelabel] = await Promise.all([
+      db.select({ id: departments.id, name: departments.name }).from(departments).orderBy(departments.name),
+      db.select({ id: designations.id, title: designations.title }).from(designations).orderBy(designations.title),
+      getWhitelabelConfig(),
+    ]);
+
+    const locked = ['submitted', 'hr_verified', 'manager_approved', 'completed'].includes(activeRec.status);
+
+    return res.json({
+      record: sanitizeOnboardingRecord(activeRec),
+      org: { departments: deptList, designations: desigList },
+      whitelabel,
+      locked,
+    });
+  } catch (err) {
+    console.error('Load public onboarding invite error:', err);
+    return res.status(500).json({ error: 'Unable to load onboarding invitation.' });
+  }
+});
+
+coreHrRouter.post('/onboarding/invite/:token/save', async (req, res) => {
+  try {
+    const token = String(req.params.token || '').trim();
+    if (!INVITE_TOKEN_RE.test(token)) {
+      return res.status(404).json({ error: 'Invalid or expired onboarding link.' });
+    }
+
+    const [rec] = await db
+      .select()
+      .from(onboardingRecords)
+      .where(eq(onboardingRecords.inviteToken, token))
+      .limit(1);
+
+    if (!rec) {
+      return res.status(404).json({ error: 'Onboarding invitation not found.' });
+    }
+
+    if (['hr_verified', 'manager_approved', 'completed'].includes(rec.status)) {
+      return res.status(409).json({ error: 'This onboarding submission has already been verified and locked by HR.' });
+    }
+
+    const schema = z.object({
+      action: z.enum(['save_draft', 'submit']),
+      draftData: z.record(z.string(), z.unknown()).optional(),
+      currentStep: z.number().int().min(1).max(4).optional(),
+      checklist: z.array(z.object({ id: z.string(), label: z.string(), done: z.boolean() })).optional(),
+      candidateName: z.string().min(2).max(140).optional(),
+      departmentId: z.number().int().nullable().optional(),
+      designationId: z.number().int().nullable().optional(),
+    });
+
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid onboarding submission payload.' });
+    }
+
+    const { action, draftData, currentStep, checklist, candidateName, departmentId, designationId } = parsed.data;
+    const mergedDraft = mergeEncryptedOnboardingDraft(rec.draftData || {}, draftData || {});
+    const nextChecklist = checklist || rec.checklist;
+
+    const metaPatch: Record<string, unknown> = {};
+    if (candidateName && candidateName.trim().length >= 2) metaPatch.candidateName = candidateName.trim();
+    if (departmentId !== undefined) metaPatch.departmentId = departmentId;
+    if (designationId !== undefined) metaPatch.designationId = designationId;
+
+    if (action === 'save_draft') {
+      const [updated] = await db
+        .update(onboardingRecords)
+        .set({
+          ...metaPatch,
+          emailVerified: true,
+          draftData: mergedDraft,
+          currentStep: currentStep ?? rec.currentStep,
+          checklist: nextChecklist,
+          status: rec.status === 'invited' ? 'in_progress' : rec.status,
+          updatedAt: new Date(),
+        })
+        .where(eq(onboardingRecords.id, rec.id))
+        .returning();
+
+      return res.json(sanitizeOnboardingRecord(updated));
+    }
+
+    // action === 'submit'
+    const [updated] = await db
+      .update(onboardingRecords)
+      .set({
+        ...metaPatch,
+        emailVerified: true,
+        draftData: mergedDraft,
+        checklist: nextChecklist,
+        offerLetterStatus: 'signed',
+        agreementStatus: 'signed',
+        status: 'submitted',
+        currentStep: 4,
+        updatedAt: new Date(),
+      })
+      .where(eq(onboardingRecords.id, rec.id))
+      .returning();
+
+    await logAudit({
+      userEmail: rec.inviteEmail,
+      userRole: 'EMPLOYEE',
+      action: 'ONBOARDING_CANDIDATE_SUBMITTED',
+      module: 'onboarding',
+      resourceType: 'onboarding',
+      resourceId: rec.id,
+      details: { candidateName: updated.candidateName, inviteEmail: updated.inviteEmail },
+    });
+
+    return res.json(sanitizeOnboardingRecord(updated));
+  } catch (err) {
+    console.error('Public onboarding save error:', err);
+    return res.status(500).json({ error: 'Failed to save onboarding details.' });
+  }
+});
+
+coreHrRouter.post('/onboarding/invite/:token/upload', (req, res) => {
+  onboardUpload.single('file')(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      return res.status(400).json({ error: uploadErr instanceof Error ? uploadErr.message : 'File upload failed.' });
+    }
+    try {
+      const token = String(req.params.token || '').trim();
+      if (!INVITE_TOKEN_RE.test(token)) {
+        if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+        return res.status(404).json({ error: 'Invalid or expired onboarding link.' });
+      }
+
+      const [rec] = await db
+        .select()
+        .from(onboardingRecords)
+        .where(eq(onboardingRecords.inviteToken, token))
+        .limit(1);
+
+      if (!rec || ['hr_verified', 'manager_approved', 'completed'].includes(rec.status)) {
+        if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+        return res.status(rec ? 409 : 404).json({
+          error: rec ? 'Onboarding dossier is already locked.' : 'Onboarding invitation not found.',
+        });
+      }
+
+      if (!req.file) {
+        return res.status(400).json({ error: 'No file provided.' });
+      }
+
+      const resolvedPath = path.resolve(req.file.path);
+      if (!resolvedPath.startsWith(ONBOARD_UPLOAD_ROOT + path.sep)) {
+        return res.status(400).json({ error: 'Invalid upload storage path.' });
+      }
+
+      const title = String(req.body?.title || req.file.originalname).trim().slice(0, 180);
+      const category = String(req.body?.category || 'KYC').trim().slice(0, 60);
+
+      const [created] = await db
+        .insert(documents)
+        .values({
+          employeeId: rec.employeeId ?? null,
+          title,
+          category,
+          fileName: req.file.originalname.slice(0, 200),
+          mimeType: req.file.mimetype,
+          fileSize: req.file.size,
+          storedPath: req.file.filename,
+          visibility: 'hr_only',
+          isEncrypted: true,
+          uploadedBy: rec.inviteEmail,
+        })
+        .returning();
+
+      return res.status(201).json({
+        id: created.id,
+        fileName: created.fileName,
+        fileSize: created.fileSize,
+      });
+    } catch (err) {
+      console.error('Public onboarding upload error:', err);
+      return res.status(500).json({ error: 'Failed to store uploaded document.' });
+    }
+  });
 });
 
 coreHrRouter.post('/onboarding/:id/advance', requireAuth, async (req: AuthRequest, res) => {
@@ -752,7 +1333,7 @@ coreHrRouter.post('/onboarding/:id/advance', requireAuth, async (req: AuthReques
     const [rec] = await db.select().from(onboardingRecords).where(eq(onboardingRecords.id, id)).limit(1);
     if (!rec) return res.status(404).json({ error: 'Onboarding record not found.' });
 
-    const { action, draftData, currentStep, checklist, candidateName, departmentId, designationId } = req.body as {
+    const { action, draftData, currentStep, checklist, candidateName, departmentId, designationId, workEmail: explicitWorkEmail } = req.body as {
       action: 'save_draft' | 'verify_email' | 'submit' | 'hr_verify' | 'manager_approve' | 'complete';
       draftData?: Record<string, unknown>;
       currentStep?: number;
@@ -760,6 +1341,7 @@ coreHrRouter.post('/onboarding/:id/advance', requireAuth, async (req: AuthReques
       candidateName?: string;
       departmentId?: number | null;
       designationId?: number | null;
+      workEmail?: string;
     };
 
     const isAdmin = isAdminPortalRole(req.authUser!.role);
@@ -885,10 +1467,36 @@ coreHrRouter.post('/onboarding/:id/advance', requireAuth, async (req: AuthReques
       const firstName = nameParts[0] || finalName;
       const lastName = nameParts.slice(1).join(' ') || 'Employee';
       const baseLocal = `${firstName.toLowerCase().replace(/[^a-z0-9]/g, '')}.${lastName.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
-      const workEmail =
-        typeof mergedDraft.workEmail === 'string' && mergedDraft.workEmail.includes('@')
+      const requestedCorpEmail =
+        typeof explicitWorkEmail === 'string' && explicitWorkEmail.trim()
+          ? explicitWorkEmail.toLowerCase().trim()
+          : typeof mergedDraft.workEmail === 'string' && mergedDraft.workEmail.trim()
           ? mergedDraft.workEmail.toLowerCase().trim()
           : `${baseLocal}.${id}@xperiserv.in`;
+
+      const corpEmailCheck = z.string().email().max(160).safeParse(requestedCorpEmail);
+      if (!corpEmailCheck.success) {
+        return res.status(400).json({ error: 'Provide a valid Corporate / Office Email ID to assign to this employee.' });
+      }
+      const workEmail = requestedCorpEmail;
+
+      const [existingCorpEmp] = await db
+        .select({ id: employees.id })
+        .from(employees)
+        .where(eq(employees.workEmail, workEmail))
+        .limit(1);
+      if (existingCorpEmp) {
+        return res.status(409).json({
+          error: `Corporate / Office Email ID (${workEmail}) is already assigned to another employee. Choose a different corporate email ID.`,
+        });
+      }
+
+      const personalEmail =
+        typeof mergedDraft.personalEmail === 'string' && mergedDraft.personalEmail.trim()
+          ? mergedDraft.personalEmail.toLowerCase().trim()
+          : rec.inviteEmail.toLowerCase().trim();
+
+      mergedDraft.workEmail = workEmail;
 
       const panEnc = typeof mergedDraft.panEnc === 'string' ? mergedDraft.panEnc : null;
       const panMasked = typeof mergedDraft.panMasked === 'string' ? mergedDraft.panMasked : null;
@@ -902,7 +1510,7 @@ coreHrRouter.post('/onboarding/:id/advance', requireAuth, async (req: AuthReques
           firstName,
           lastName,
           workEmail,
-          personalEmail: typeof mergedDraft.personalEmail === 'string' ? mergedDraft.personalEmail : rec.inviteEmail,
+          personalEmail,
           phone: typeof mergedDraft.phone === 'string' ? mergedDraft.phone : null,
           dateOfBirth: typeof mergedDraft.dateOfBirth === 'string' ? mergedDraft.dateOfBirth : null,
           bloodGroup: typeof mergedDraft.bloodGroup === 'string' ? mergedDraft.bloodGroup : null,
@@ -925,7 +1533,6 @@ coreHrRouter.post('/onboarding/:id/advance', requireAuth, async (req: AuthReques
           dpdpConsentGiven: true,
           dpdpConsentAt: new Date(),
         })
-        .onConflictDoNothing()
         .returning();
 
       const [updated] = await db
@@ -947,10 +1554,26 @@ coreHrRouter.post('/onboarding/:id/advance', requireAuth, async (req: AuthReques
         action: 'ONBOARDING_COMPLETED',
         module: 'onboarding',
         resourceId: id,
-        details: { generatedEmployeeCode: employeeCode, workEmail },
+        details: { generatedEmployeeCode: employeeCode, workEmail, personalEmail },
       });
 
-      return res.json({ onboarding: sanitizeOnboardingRecord(updated), employee: newEmp || null });
+      const emailDelivery = newEmp
+        ? await notifyEmployeeOfficeChange({
+            employee: newEmp,
+            eyebrow: 'Onboarding Complete',
+            title: 'Your Corporate Email & Employee ID Are Ready',
+            summary:
+              'Your onboarding with Allientic Lab Technologies is complete. Your official Corporate / Office Email ID has been assigned in HRMS—all company announcements and HR updates will be delivered to this address.',
+            changes: [
+              { label: 'Employee ID', value: newEmp.employeeCode },
+              { label: 'Corporate / Office Email ID', value: newEmp.workEmail },
+              { label: 'Date of Joining', value: newEmp.dateOfJoining },
+            ],
+            inAppType: 'success',
+          })
+        : null;
+
+      return res.json({ onboarding: sanitizeOnboardingRecord(updated), employee: newEmp || null, emailDelivery });
     }
 
     return res.status(400).json({ error: 'Unsupported onboarding action.' });

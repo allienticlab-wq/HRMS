@@ -53,6 +53,7 @@ async function startServer() {
   app.use('/api/auth/claim-admin', authLimiter);
   app.use('/api/auth/otp/request', authLimiter);
   app.use('/api/auth/otp/verify', authLimiter);
+  app.use('/api/onboarding/invite', authLimiter);
   app.use('/api', apiLimiter);
 
   // Health check

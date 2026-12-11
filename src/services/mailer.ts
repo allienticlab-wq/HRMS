@@ -148,10 +148,15 @@ export async function saveSmtpConfig(
   return getSmtpStatus();
 }
 
+function sanitizeEmailHeader(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ').trim();
+}
+
 export async function sendTransactionalEmail(params: {
   to: string;
   subject: string;
   text: string;
+  html?: string;
 }): Promise<{ delivered: boolean; status: 'sent' | 'smtp_not_configured' | 'failed'; detail: string }> {
   const smtp = await getSmtpRuntimeConfig();
   if (!smtp.configured) {
@@ -161,6 +166,9 @@ export async function sendTransactionalEmail(params: {
       detail: 'SMTP is not configured. Configure SMTP in Admin → Integrations & Whitelabel or server secrets.',
     };
   }
+
+  const safeTo = sanitizeEmailHeader(params.to);
+  const safeSubject = sanitizeEmailHeader(params.subject);
 
   try {
     const transporter = nodemailer.createTransport({
@@ -174,13 +182,14 @@ export async function sendTransactionalEmail(params: {
     });
 
     await transporter.sendMail({
-      from: `${smtp.fromName} <${smtp.fromEmail}>`,
-      to: params.to,
-      subject: params.subject,
+      from: `${sanitizeEmailHeader(smtp.fromName)} <${sanitizeEmailHeader(smtp.fromEmail)}>`,
+      to: safeTo,
+      subject: safeSubject,
       text: params.text,
+      ...(params.html ? { html: params.html } : {}),
     });
 
-    return { delivered: true, status: 'sent', detail: `Email delivered to ${params.to} via ${smtp.host}` };
+    return { delivered: true, status: 'sent', detail: `Email delivered to ${safeTo} via ${smtp.host}` };
   } catch (err: unknown) {
     return {
       delivered: false,
@@ -189,3 +198,108 @@ export async function sendTransactionalEmail(params: {
     };
   }
 }
+
+export interface BatchEmailResult {
+  attempted: number;
+  sent: number;
+  failed: number;
+  status: 'sent' | 'partial' | 'smtp_not_configured' | 'no_recipients' | 'failed';
+  detail: string;
+}
+
+export async function sendBatchTransactionalEmails(
+  messages: Array<{ to: string; subject: string; text: string; html?: string }>
+): Promise<BatchEmailResult> {
+  const seen = new Set<string>();
+  const uniqueMessages = messages.filter((m) => {
+    const normalized = sanitizeEmailHeader(m.to).toLowerCase();
+    if (!normalized || !normalized.includes('@') || seen.has(normalized)) return false;
+    seen.add(normalized);
+    return true;
+  });
+
+  if (uniqueMessages.length === 0) {
+    return {
+      attempted: 0,
+      sent: 0,
+      failed: 0,
+      status: 'no_recipients',
+      detail: 'No active employees with assigned Corporate / Office Email IDs were found.',
+    };
+  }
+
+  const smtp = await getSmtpRuntimeConfig();
+  if (!smtp.configured) {
+    return {
+      attempted: uniqueMessages.length,
+      sent: 0,
+      failed: 0,
+      status: 'smtp_not_configured',
+      detail: 'SMTP is not configured. Configure SMTP in Admin → Integrations & Whitelabel to deliver emails to employee office mail IDs.',
+    };
+  }
+
+  const transporter = nodemailer.createTransport({
+    pool: true,
+    maxConnections: 3,
+    host: smtp.host,
+    port: smtp.port,
+    secure: smtp.secure,
+    auth: {
+      user: smtp.username,
+      pass: smtp.password,
+    },
+  });
+
+  const fromHeader = `${sanitizeEmailHeader(smtp.fromName)} <${sanitizeEmailHeader(smtp.fromEmail)}>`;
+  let sent = 0;
+  let failed = 0;
+  let lastError = '';
+
+  try {
+    for (const msg of uniqueMessages) {
+      try {
+        await transporter.sendMail({
+          from: fromHeader,
+          to: sanitizeEmailHeader(msg.to),
+          subject: sanitizeEmailHeader(msg.subject),
+          text: msg.text,
+          ...(msg.html ? { html: msg.html } : {}),
+        });
+        sent += 1;
+      } catch (err: unknown) {
+        failed += 1;
+        lastError = err instanceof Error ? err.message : 'SMTP delivery error';
+      }
+    }
+  } finally {
+    transporter.close();
+  }
+
+  if (sent === uniqueMessages.length) {
+    return {
+      attempted: uniqueMessages.length,
+      sent,
+      failed: 0,
+      status: 'sent',
+      detail: `Delivered to ${sent} employee office email ID(s) via ${smtp.host}.`,
+    };
+  }
+  if (sent > 0) {
+    return {
+      attempted: uniqueMessages.length,
+      sent,
+      failed,
+      status: 'partial',
+      detail: `Delivered to ${sent} of ${uniqueMessages.length} office email ID(s) (${failed} failed${lastError ? `: ${lastError}` : ''}).`,
+    };
+  }
+  return {
+    attempted: uniqueMessages.length,
+    sent: 0,
+    failed,
+    status: 'failed',
+    detail: lastError || 'Failed to deliver emails via SMTP.',
+  };
+}
+

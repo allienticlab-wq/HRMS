@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { jsPDF } from 'jspdf';
-import { AlertTriangle, Check, CheckCircle2, FileDown, Plus, Search, Sparkles, Trash2, UserPlus, X } from 'lucide-react';
+import { AlertTriangle, Check, CheckCircle2, Copy, FileDown, Mail, Plus, Search, Sparkles, Trash2, UserPlus, X } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { OnboardingWizard, WizardOnboardingRecord } from '../OnboardingWizard';
 
@@ -99,10 +99,14 @@ export const EmployeesModule: React.FC = () => {
   const [deleting, setDeleting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const [notifyCreateEmail, setNotifyCreateEmail] = useState(true);
+  const [notifyEditEmail, setNotifyEditEmail] = useState(true);
+
   const [form, setForm] = useState({
     firstName: '',
     lastName: '',
     workEmail: '',
+    personalEmail: '',
     phone: '',
     departmentId: '',
     designationId: '',
@@ -139,12 +143,17 @@ export const EmployeesModule: React.FC = () => {
     e.preventDefault();
     setNotice(null);
     try {
-      await apiFetch('/api/employees', {
+      const res = await apiFetch<{
+        workEmail: string;
+        employeeCode: string;
+        emailDelivery?: { delivered: boolean; status: string; detail: string } | null;
+      }>('/api/employees', {
         method: 'POST',
         body: JSON.stringify({
           firstName: form.firstName,
           lastName: form.lastName,
           workEmail: form.workEmail,
+          personalEmail: form.personalEmail || undefined,
           phone: form.phone || undefined,
           departmentId: form.departmentId ? Number(form.departmentId) : null,
           designationId: form.designationId ? Number(form.designationId) : null,
@@ -157,14 +166,21 @@ export const EmployeesModule: React.FC = () => {
           bankAccountNumber: form.bankAccountNumber || undefined,
           ifscCode: form.ifscCode || undefined,
           annualCtc: form.annualCtc ? Number(form.annualCtc) : null,
+          notifyByEmail: notifyCreateEmail,
         }),
       });
       setShowCreate(false);
-      setNotice('Employee created with encrypted PAN/bank storage and auto-generated Employee ID.');
+      const emailMsg = res.emailDelivery
+        ? res.emailDelivery.delivered
+          ? ` Welcome email sent to corporate office mail ID (${res.workEmail}).`
+          : ` (${res.emailDelivery.detail})`
+        : '';
+      setNotice(`Employee ${res.employeeCode} created with Corporate Email ${res.workEmail}.${emailMsg}`);
       setForm({
         firstName: '',
         lastName: '',
         workEmail: '',
+        personalEmail: '',
         phone: '',
         departmentId: '',
         designationId: '',
@@ -187,20 +203,40 @@ export const EmployeesModule: React.FC = () => {
   const handleProfileSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selected) return;
+    const isAdminUser = user?.role !== 'EMPLOYEE';
     try {
-      await apiFetch(`/api/employees/${selected.id}`, {
+      const res = await apiFetch<{
+        workEmail: string;
+        emailDelivery?: { delivered: boolean; status: string; detail: string; recipient?: string | null } | null;
+      }>(`/api/employees/${selected.id}`, {
         method: 'PUT',
         body: JSON.stringify({
+          ...(isAdminUser
+            ? {
+                workEmail: selected.workEmail,
+                departmentId: selected.departmentId,
+                designationId: selected.designationId,
+                branchId: selected.branchId,
+                shiftId: selected.shiftId,
+                status: selected.status,
+                notifyByEmail: notifyEditEmail,
+              }
+            : {}),
+          personalEmail: selected.personalEmail || '',
           phone: selected.phone,
           currentAddress: selected.currentAddress,
           emergencyContactName: selected.emergencyContactName,
           emergencyContactPhone: selected.emergencyContactPhone,
           educationSummary: selected.educationSummary,
-          status: selected.status,
           dpdpConsentGiven: selected.dpdpConsentGiven,
         }),
       });
-      setNotice('Employee profile updated.');
+      const mailSuffix = res.emailDelivery
+        ? res.emailDelivery.delivered
+          ? ` Change notification emailed to office mail ID (${res.emailDelivery.recipient || res.workEmail}).`
+          : ` (${res.emailDelivery.detail})`
+        : '';
+      setNotice(`Employee profile updated.${mailSuffix}`);
       setSelected(null);
       load();
     } catch (err: unknown) {
@@ -263,7 +299,8 @@ export const EmployeesModule: React.FC = () => {
       !q ||
       `${r.firstName} ${r.lastName}`.toLowerCase().includes(q) ||
       r.employeeCode.toLowerCase().includes(q) ||
-      r.workEmail.toLowerCase().includes(q);
+      r.workEmail.toLowerCase().includes(q) ||
+      (r.personalEmail || '').toLowerCase().includes(q);
     const matchesDept = deptFilter === 'all' || String(r.departmentId) === deptFilter;
     return matchesSearch && matchesDept;
   });
@@ -366,7 +403,14 @@ export const EmployeesModule: React.FC = () => {
                         <div className="font-medium text-slate-900 dark:text-white">
                           {emp.firstName} {emp.lastName}
                         </div>
-                        <div className="text-xs text-slate-500 dark:text-slate-400">{emp.workEmail}</div>
+                        <div className="text-xs text-slate-600 dark:text-slate-300 font-mono">
+                          {emp.workEmail}
+                        </div>
+                        {emp.personalEmail && emp.personalEmail.toLowerCase() !== emp.workEmail.toLowerCase() && (
+                          <div className="text-[11px] text-slate-400 dark:text-slate-500">
+                            Personal: {emp.personalEmail}
+                          </div>
+                        )}
                       </div>
                     </div>
                   </td>
@@ -447,8 +491,35 @@ export const EmployeesModule: React.FC = () => {
                 <input required value={form.lastName} onChange={(e) => setForm({ ...form, lastName: e.target.value })} className={INPUT_CLS} />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">Work Email</label>
-                <input required type="email" value={form.workEmail} onChange={(e) => setForm({ ...form, workEmail: e.target.value })} placeholder="name@xperiserv.in" className={INPUT_CLS} />
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Corporate / Office Email ID (Assigned in HRMS) *
+                </label>
+                <input
+                  required
+                  type="email"
+                  value={form.workEmail}
+                  onChange={(e) => setForm({ ...form, workEmail: e.target.value })}
+                  placeholder="name@xperiserv.in"
+                  className={INPUT_CLS}
+                />
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Used for portal sign-in, company announcements, and official HR change alerts.
+                </p>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Personal Email ID (Separate)
+                </label>
+                <input
+                  type="email"
+                  value={form.personalEmail}
+                  onChange={(e) => setForm({ ...form, personalEmail: e.target.value })}
+                  placeholder="personal@gmail.com"
+                  className={INPUT_CLS}
+                />
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Stored separately for personal contact only — announcements go to Office Email.
+                </p>
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">Phone</label>
@@ -506,6 +577,14 @@ export const EmployeesModule: React.FC = () => {
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">IFSC Code</label>
                 <input value={form.ifscCode} onChange={(e) => setForm({ ...form, ifscCode: e.target.value })} placeholder="HDFC0000184" className={INPUT_CLS} />
               </div>
+              <label className="sm:col-span-2 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 pt-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={notifyCreateEmail}
+                  onChange={(e) => setNotifyCreateEmail(e.target.checked)}
+                />
+                <span>Send corporate email assignment &amp; welcome notice to the Office Email ID</span>
+              </label>
               <div className="sm:col-span-2 flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button type="button" onClick={() => setShowCreate(false)} className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium">
                   Cancel
@@ -545,6 +624,109 @@ export const EmployeesModule: React.FC = () => {
             </div>
 
             <form onSubmit={handleProfileSave} className="space-y-3">
+              {/* Corporate / Office Email vs Personal Email */}
+              <div className="rounded-xl border border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20 p-3.5 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Corporate / Office Email ID
+                    </label>
+                    <input
+                      required
+                      type="email"
+                      disabled={user?.role === 'EMPLOYEE'}
+                      value={selected.workEmail}
+                      onChange={(e) => setSelected({ ...selected, workEmail: e.target.value })}
+                      placeholder="employee@xperiserv.in"
+                      className={`${INPUT_CLS} disabled:opacity-65 font-mono text-xs`}
+                    />
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      Assigned by HR · Receives all announcements &amp; official HRMS updates.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Personal Email ID (Separate)
+                    </label>
+                    <input
+                      type="email"
+                      value={selected.personalEmail || ''}
+                      onChange={(e) => setSelected({ ...selected, personalEmail: e.target.value })}
+                      placeholder="personal@gmail.com"
+                      className={INPUT_CLS}
+                    />
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      Kept separate from corporate communications.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {user?.role !== 'EMPLOYEE' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">Department</label>
+                    <select
+                      value={selected.departmentId ?? ''}
+                      onChange={(e) =>
+                        setSelected({ ...selected, departmentId: e.target.value ? Number(e.target.value) : null })
+                      }
+                      className={INPUT_CLS}
+                    >
+                      <option value="">Unassigned</option>
+                      {org.departments.map((d) => (
+                        <option key={d.id} value={d.id}>{d.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">Designation</label>
+                    <select
+                      value={selected.designationId ?? ''}
+                      onChange={(e) =>
+                        setSelected({ ...selected, designationId: e.target.value ? Number(e.target.value) : null })
+                      }
+                      className={INPUT_CLS}
+                    >
+                      <option value="">Unassigned</option>
+                      {org.designations.map((d) => (
+                        <option key={d.id} value={d.id}>{d.title}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">Branch / Location</label>
+                    <select
+                      value={selected.branchId ?? ''}
+                      onChange={(e) =>
+                        setSelected({ ...selected, branchId: e.target.value ? Number(e.target.value) : null })
+                      }
+                      className={INPUT_CLS}
+                    >
+                      <option value="">Unassigned</option>
+                      {org.branches.map((b) => (
+                        <option key={b.id} value={b.id}>{b.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">Shift Schedule</label>
+                    <select
+                      value={selected.shiftId ?? ''}
+                      onChange={(e) =>
+                        setSelected({ ...selected, shiftId: e.target.value ? Number(e.target.value) : null })
+                      }
+                      className={INPUT_CLS}
+                    >
+                      <option value="">Unassigned</option>
+                      {org.shifts.map((s) => (
+                        <option key={s.id} value={s.id}>{s.name} ({s.startTime}-{s.endTime})</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">Phone</label>
@@ -583,7 +765,18 @@ export const EmployeesModule: React.FC = () => {
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">Education Summary</label>
                 <input value={selected.educationSummary || ''} onChange={(e) => setSelected({ ...selected, educationSummary: e.target.value })} className={INPUT_CLS} />
               </div>
-              <label className="flex items-start gap-2.5 pt-2 text-xs text-slate-600 dark:text-slate-400">
+              {user?.role !== 'EMPLOYEE' && (
+                <label className="flex items-start gap-2.5 pt-1 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={notifyEditEmail}
+                    onChange={(e) => setNotifyEditEmail(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300"
+                  />
+                  <span>Email official change summary to employee&apos;s Corporate / Office Email ID ({selected.workEmail})</span>
+                </label>
+              )}
+              <label className="flex items-start gap-2.5 pt-1 text-xs text-slate-600 dark:text-slate-400">
                 <input
                   type="checkbox"
                   checked={selected.dpdpConsentGiven}
@@ -711,7 +904,14 @@ export const OnboardingModule: React.FC = () => {
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardRecord, setWizardRecord] = useState<WizardOnboardingRecord | null>(null);
   const [showInvite, setShowInvite] = useState(false);
+  const [sendingInvite, setSendingInvite] = useState(false);
+  const [resendingId, setResendingId] = useState<number | null>(null);
+  const [copiedId, setCopiedId] = useState<number | 'banner' | null>(null);
+  const [lastInviteLink, setLastInviteLink] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [completeTarget, setCompleteTarget] = useState<OnboardingRow | null>(null);
+  const [assignedCorpEmail, setAssignedCorpEmail] = useState('');
+  const [completing, setCompleting] = useState(false);
   const [inviteForm, setInviteForm] = useState({ candidateName: '', inviteEmail: '', departmentId: '', designationId: '', dateOfJoining: new Date().toISOString().slice(0, 10) });
 
   const load = async () => {
@@ -723,6 +923,18 @@ export const OnboardingModule: React.FC = () => {
   useEffect(() => {
     load();
   }, []);
+
+  const buildLocalInviteUrl = (token: string) => `${window.location.origin}/onboard/${token}`;
+
+  const copyInviteUrl = async (url: string, key: number | 'banner') => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedId(key);
+      setTimeout(() => setCopiedId((curr) => (curr === key ? null : curr)), 2000);
+    } catch {
+      setNotice(`Copy this onboarding link: ${url}`);
+    }
+  };
 
   const openNewWizard = () => {
     setWizardRecord(null);
@@ -749,35 +961,118 @@ export const OnboardingModule: React.FC = () => {
 
   const handleInvite = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiFetch('/api/onboarding', {
-      method: 'POST',
-      body: JSON.stringify({
-        candidateName: inviteForm.candidateName,
-        inviteEmail: inviteForm.inviteEmail,
-        departmentId: inviteForm.departmentId ? Number(inviteForm.departmentId) : null,
-        designationId: inviteForm.designationId ? Number(inviteForm.designationId) : null,
-        dateOfJoining: inviteForm.dateOfJoining,
-      }),
-    });
-    setShowInvite(false);
-    setInviteForm({ candidateName: '', inviteEmail: '', departmentId: '', designationId: '', dateOfJoining: new Date().toISOString().slice(0, 10) });
-    setNotice('Onboarding invitation created with candidate draft workspace.');
-    load();
+    setSendingInvite(true);
+    setNotice(null);
+    try {
+      const res = await apiFetch<{
+        inviteToken: string;
+        inviteUrl?: string;
+        inviteEmail: string;
+        emailDelivery?: { delivered: boolean; status: string; detail: string };
+      }>('/api/onboarding', {
+        method: 'POST',
+        body: JSON.stringify({
+          candidateName: inviteForm.candidateName,
+          inviteEmail: inviteForm.inviteEmail,
+          departmentId: inviteForm.departmentId ? Number(inviteForm.departmentId) : null,
+          designationId: inviteForm.designationId ? Number(inviteForm.designationId) : null,
+          dateOfJoining: inviteForm.dateOfJoining,
+          sendEmail: true,
+        }),
+      });
+      const shareUrl = buildLocalInviteUrl(res.inviteToken);
+      setLastInviteLink(shareUrl);
+      setShowInvite(false);
+      setInviteForm({ candidateName: '', inviteEmail: '', departmentId: '', designationId: '', dateOfJoining: new Date().toISOString().slice(0, 10) });
+
+      if (res.emailDelivery?.delivered) {
+        setNotice(`Onboarding link emailed to ${res.inviteEmail}. You can also copy the direct link below.`);
+      } else {
+        setNotice(
+          `Onboarding link created for ${res.inviteEmail}. Email could not be sent (${res.emailDelivery?.detail || 'SMTP not configured'}) — copy and share the link below, or configure SMTP in Integrations.`
+        );
+      }
+      load();
+    } catch (err: unknown) {
+      setNotice(err instanceof Error ? err.message : 'Unable to send onboarding invite.');
+    } finally {
+      setSendingInvite(false);
+    }
+  };
+
+  const handleResendEmail = async (rec: OnboardingRow) => {
+    setResendingId(rec.id);
+    setNotice(null);
+    try {
+      const res = await apiFetch<{
+        inviteUrl: string;
+        emailDelivery: { delivered: boolean; status: string; detail: string };
+      }>(`/api/onboarding/${rec.id}/resend-invite`, { method: 'POST' });
+      const shareUrl = buildLocalInviteUrl(rec.inviteToken);
+      setLastInviteLink(shareUrl);
+      if (res.emailDelivery.delivered) {
+        setNotice(`Onboarding link re-sent to ${rec.inviteEmail}.`);
+      } else {
+        setNotice(`Email not delivered (${res.emailDelivery.detail}). Copy the link directly from the card below.`);
+      }
+    } catch (err: unknown) {
+      setNotice(err instanceof Error ? err.message : 'Unable to resend onboarding email.');
+    } finally {
+      setResendingId(null);
+    }
+  };
+
+  const suggestCorporateEmail = (rec: OnboardingRow) => {
+    const existing = typeof rec.draftData?.workEmail === 'string' ? rec.draftData.workEmail.trim() : '';
+    if (existing && existing.includes('@')) return existing;
+    const parts = rec.candidateName.trim().toLowerCase().split(/\s+/);
+    const first = (parts[0] || 'employee').replace(/[^a-z0-9]/g, '');
+    const last = parts.slice(1).join('').replace(/[^a-z0-9]/g, '');
+    return `${last ? `${first}.${last}` : first}@xperiserv.in`;
   };
 
   const advance = async (id: number, action: string, extra?: Record<string, unknown>) => {
-    await apiFetch(`/api/onboarding/${id}/advance`, {
-      method: 'POST',
-      body: JSON.stringify({ action, ...extra }),
-    });
-    setNotice(`Onboarding workflow updated (${action.replace('_', ' ')}).`);
-    load();
+    try {
+      const res = await apiFetch<{
+        employee?: { employeeCode: string; workEmail: string } | null;
+        emailDelivery?: { delivered: boolean; detail: string } | null;
+      }>(`/api/onboarding/${id}/advance`, {
+        method: 'POST',
+        body: JSON.stringify({ action, ...extra }),
+      });
+      if (action === 'complete' && res.employee) {
+        const mailInfo = res.emailDelivery?.delivered
+          ? ` Welcome email sent to ${res.employee.workEmail}.`
+          : res.emailDelivery?.detail
+          ? ` (${res.emailDelivery.detail})`
+          : '';
+        setNotice(`Employee ${res.employee.employeeCode} created with Corporate Email ${res.employee.workEmail}.${mailInfo}`);
+      } else {
+        setNotice(`Onboarding workflow updated (${action.replace('_', ' ')}).`);
+      }
+      load();
+    } catch (err: unknown) {
+      setNotice(err instanceof Error ? err.message : 'Unable to update onboarding workflow.');
+    }
+  };
+
+  const handleCompleteWithCorpEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!completeTarget) return;
+    setCompleting(true);
+    try {
+      await advance(completeTarget.id, 'complete', { workEmail: assignedCorpEmail.trim() });
+      setCompleteTarget(null);
+      setAssignedCorpEmail('');
+    } finally {
+      setCompleting(false);
+    }
   };
 
   const downloadCertificate = (rec: OnboardingRow) => {
     const doc = new jsPDF();
     doc.setFontSize(18);
-    doc.text('ALLIENTIC LAB TECHNOLOGIES PVT. LTD.', 20, 26);
+    doc.text('ALLIENTIC LAB TECHNOLOGIES', 20, 26);
     doc.setFontSize(13);
     doc.text('Employee Onboarding Completion Acknowledgement', 20, 38);
     doc.setFontSize(10);
@@ -824,9 +1119,34 @@ export const OnboardingModule: React.FC = () => {
       </div>
 
       {notice && (
-        <div className="rounded-lg border border-indigo-200 dark:border-indigo-900 bg-indigo-50 dark:bg-indigo-950/40 px-4 py-2.5 text-xs text-indigo-800 dark:text-indigo-200 flex items-center justify-between">
-          <span>{notice}</span>
-          <button type="button" onClick={() => setNotice(null)}><X className="w-3.5 h-3.5" /></button>
+        <div className="rounded-xl border border-indigo-200 dark:border-indigo-900 bg-indigo-50 dark:bg-indigo-950/40 px-4 py-3 text-xs text-indigo-800 dark:text-indigo-200 space-y-2">
+          <div className="flex items-start justify-between gap-3">
+            <span>{notice}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setNotice(null);
+                setLastInviteLink(null);
+              }}
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          {lastInviteLink && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <code className="flex-1 min-w-[200px] truncate rounded-lg bg-white/80 dark:bg-slate-900/80 border border-indigo-200/80 dark:border-indigo-800 px-2.5 py-1.5 font-mono text-[11px] text-slate-700 dark:text-slate-200">
+                {lastInviteLink}
+              </code>
+              <button
+                type="button"
+                onClick={() => copyInviteUrl(lastInviteLink, 'banner')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium cursor-pointer"
+              >
+                {copiedId === 'banner' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedId === 'banner' ? 'Copied' : 'Copy Link'}</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -882,6 +1202,27 @@ export const OnboardingModule: React.FC = () => {
                 >
                   {rec.status === 'completed' ? 'Inspect Dossier' : 'Continue Onboarding Wizard'}
                 </button>
+                {rec.status !== 'completed' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => copyInviteUrl(buildLocalInviteUrl(rec.inviteToken), rec.id)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      {copiedId === rec.id ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedId === rec.id ? 'Link Copied' : 'Copy Link'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={resendingId === rec.id}
+                      onClick={() => handleResendEmail(rec)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-900/70 bg-indigo-50/70 dark:bg-indigo-950/40 text-xs font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-950/70 cursor-pointer disabled:opacity-50"
+                    >
+                      <Mail className="w-3.5 h-3.5" />
+                      <span>{resendingId === rec.id ? 'Sending...' : 'Email Link'}</span>
+                    </button>
+                  </>
+                )}
                 {rec.status === 'submitted' && (
                   <button
                     type="button"
@@ -903,10 +1244,13 @@ export const OnboardingModule: React.FC = () => {
                 {rec.status === 'manager_approved' && (
                   <button
                     type="button"
-                    onClick={() => advance(rec.id, 'complete')}
+                    onClick={() => {
+                      setCompleteTarget(rec);
+                      setAssignedCorpEmail(suggestCorporateEmail(rec));
+                    }}
                     className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-700 cursor-pointer"
                   >
-                    Complete & Issue Employee ID
+                    Assign Corp Email &amp; Issue ID
                   </button>
                 )}
               </div>
@@ -915,22 +1259,83 @@ export const OnboardingModule: React.FC = () => {
         })}
       </div>
 
+      {/* Assign Corporate Email & Complete Onboarding Modal */}
+      {completeTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
+            <div className="flex items-center justify-between mb-2">
+              <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                Assign Corporate / Office Email ID
+              </h2>
+              <button type="button" onClick={() => setCompleteTarget(null)}>
+                <X className="w-4 h-4 text-slate-400" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mb-4">
+              Assign the official company email ID for <strong className="text-slate-800 dark:text-slate-200">{completeTarget.candidateName}</strong>. Their personal email (<span className="font-mono">{completeTarget.inviteEmail}</span>) will remain stored separately, while all announcements and HR updates will go to their Corporate Email ID.
+            </p>
+            <form onSubmit={handleCompleteWithCorpEmail} className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Personal Email ID (Separate)
+                </label>
+                <input disabled value={completeTarget.inviteEmail} className={`${INPUT_CLS} opacity-65 font-mono text-xs`} />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Corporate / Office Email ID *
+                </label>
+                <input
+                  required
+                  type="email"
+                  value={assignedCorpEmail}
+                  onChange={(e) => setAssignedCorpEmail(e.target.value)}
+                  placeholder="name@xperiserv.in"
+                  className={`${INPUT_CLS} font-mono text-xs`}
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-3">
+                <button
+                  type="button"
+                  disabled={completing}
+                  onClick={() => setCompleteTarget(null)}
+                  className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={completing}
+                  className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium cursor-pointer disabled:opacity-60"
+                >
+                  {completing ? 'Completing...' : 'Assign Email & Issue ID'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Quick Invite Modal */}
       {showInvite && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
-            <div className="flex items-center justify-between mb-4">
-              <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">Send Onboarding Invite</h2>
+            <div className="flex items-center justify-between mb-2">
+              <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">Quick Onboarding Invite</h2>
               <button type="button" onClick={() => setShowInvite(false)}><X className="w-4 h-4 text-slate-400" /></button>
             </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mb-4">
+              A private self-onboarding link will be emailed to the candidate so they can fill in personal info, encrypted bank/PAN details, and upload KYC documents.
+            </p>
             <form onSubmit={handleInvite} className="space-y-3">
               <div>
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">Candidate Full Name</label>
                 <input required value={inviteForm.candidateName} onChange={(e) => setInviteForm({ ...inviteForm, candidateName: e.target.value })} className={INPUT_CLS} />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">Personal Email</label>
-                <input required type="email" value={inviteForm.inviteEmail} onChange={(e) => setInviteForm({ ...inviteForm, inviteEmail: e.target.value })} className={INPUT_CLS} />
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">Candidate Personal Email</label>
+                <input required type="email" value={inviteForm.inviteEmail} onChange={(e) => setInviteForm({ ...inviteForm, inviteEmail: e.target.value })} placeholder="candidate@gmail.com" className={INPUT_CLS} />
+                <p className="mt-1 text-[11px] text-slate-400">Used to send the onboarding link; Corporate / Office Email ID is assigned by HR in HRMS.</p>
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">Department</label>
@@ -951,8 +1356,11 @@ export const OnboardingModule: React.FC = () => {
                 <input type="date" value={inviteForm.dateOfJoining} onChange={(e) => setInviteForm({ ...inviteForm, dateOfJoining: e.target.value })} className={INPUT_CLS} />
               </div>
               <div className="flex justify-end gap-2 pt-3">
-                <button type="button" onClick={() => setShowInvite(false)} className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium">Cancel</button>
-                <button type="submit" className="px-4 py-2 rounded-lg bg-[var(--brand-primary)] text-white text-xs font-medium cursor-pointer">Send Invite</button>
+                <button type="button" disabled={sendingInvite} onClick={() => setShowInvite(false)} className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium">Cancel</button>
+                <button type="submit" disabled={sendingInvite} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--brand-primary)] text-white text-xs font-medium cursor-pointer disabled:opacity-60">
+                  <Mail className="w-3.5 h-3.5" />
+                  <span>{sendingInvite ? 'Sending Link...' : 'Send Invite Link'}</span>
+                </button>
               </div>
             </form>
           </div>
