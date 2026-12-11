@@ -1,7 +1,7 @@
 # Allientic HRMS — Easy Deployment Guide (Easypanel & Docker)
 
 **Product:** Allientic HRMS  
-**Company:** Allientic Lab Technologies Pvt. Ltd.  
+**Company:** Allientic Lab Technologies  
 **Canonical Domain:** `https://hr.xperiserv.in`
 
 ---

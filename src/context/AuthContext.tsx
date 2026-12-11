@@ -23,7 +23,7 @@ export interface OtpChannelsStatus {
 
 const DEFAULT_BRAND: WhitelabelBrand = {
   brandName: 'Allientic HRMS',
-  companyName: 'Allientic Lab Technologies Pvt. Ltd.',
+  companyName: 'Allientic Lab Technologies',
   primaryDomain: 'https://hr.xperiserv.in',
   supportEmail: 'hr@xperiserv.in',
   logoUrl: '/icon.svg',
@@ -31,7 +31,7 @@ const DEFAULT_BRAND: WhitelabelBrand = {
   primaryColor: '#4f46e5',
   loginHeadline: 'Unified Workforce Platform',
   loginSubtitle: 'Secure Admin & Employee Self-Service portal with OTP authentication and Zoho Payroll sync.',
-  footerText: 'Allientic Lab Technologies Pvt. Ltd.',
+  footerText: 'Allientic Lab Technologies',
   hidePoweredBy: true,
 };
 

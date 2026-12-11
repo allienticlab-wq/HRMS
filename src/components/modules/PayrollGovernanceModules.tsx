@@ -359,7 +359,7 @@ export const ReportsModule: React.FC = () => {
       doc.setFontSize(18);
       doc.text('ALLIENTIC HRMS — Executive Summary Report', 20, 24);
       doc.setFontSize(10);
-      doc.text(`Company: Allientic Lab Technologies Pvt. Ltd. | Domain: https://hr.xperiserv.in`, 20, 34);
+      doc.text(`Company: Allientic Lab Technologies | Domain: https://hr.xperiserv.in`, 20, 34);
       doc.text(`Generated: ${new Date().toLocaleString()}`, 20, 41);
       let y = 58;
       Object.entries(dash.metrics).forEach(([k, v]) => {
@@ -756,7 +756,7 @@ export const SystemSettingsModule: React.FC = () => {
   });
   const [brand, setBrand] = useState<WhitelabelBrand>({
     brandName: 'Allientic HRMS',
-    companyName: 'Allientic Lab Technologies Pvt. Ltd.',
+    companyName: 'Allientic Lab Technologies',
     primaryDomain: 'https://hr.xperiserv.in',
     supportEmail: 'hr@xperiserv.in',
     logoUrl: '/icon.svg',
@@ -764,7 +764,7 @@ export const SystemSettingsModule: React.FC = () => {
     primaryColor: '#4f46e5',
     loginHeadline: 'Unified Workforce Platform',
     loginSubtitle: 'Secure Admin & Employee Self-Service portal with OTP authentication and Zoho Payroll sync.',
-    footerText: 'Allientic Lab Technologies Pvt. Ltd.',
+    footerText: 'Allientic Lab Technologies',
     hidePoweredBy: true,
   });
 

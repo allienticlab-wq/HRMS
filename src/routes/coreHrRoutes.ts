@@ -18,10 +18,12 @@ import {
   offboardingRecords,
   onboardingRecords,
   payrollRecords,
+  sessions,
   shifts,
   supportTickets,
   systemSettings,
   tasks,
+  users,
   zohoIntegration,
 } from '../db/schema.ts';
 import { encryptSensitive, generateOpaqueToken, maskBankAccount, maskPan } from '../lib/crypto.ts';
@@ -485,6 +487,94 @@ coreHrRouter.put('/employees/:id', requireAuth, async (req: AuthRequest, res) =>
   } catch (err) {
     console.error('Update employee error:', err);
     return res.status(500).json({ error: 'Failed to update employee profile.' });
+  }
+});
+
+coreHrRouter.delete('/employees/:id', requireAuth, requirePermission('employees', 'canDelete'), async (req: AuthRequest, res) => {
+  try {
+    if (!isAdminPortalRole(req.authUser!.role)) {
+      return res.status(403).json({ error: 'Only Admin portal roles can delete employees.' });
+    }
+
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ error: 'Invalid employee ID.' });
+    }
+
+    const [target] = await db.select().from(employees).where(eq(employees.id, id)).limit(1);
+    if (!target) {
+      return res.status(404).json({ error: 'Employee not found.' });
+    }
+
+    // Prevent deleting your own active admin record
+    if (req.authUser!.employeeId === target.id || (target.userId && target.userId === req.authUser!.id)) {
+      return res.status(400).json({ error: 'You cannot delete your own active account.' });
+    }
+
+    const removeAccount = req.query.removeAccount !== 'false';
+
+    // Protect SUPER_ADMIN accounts from deletion by non-SUPER_ADMINs or removing the last SUPER_ADMIN
+    if (target.userId) {
+      const [linkedUser] = await db.select().from(users).where(eq(users.id, target.userId)).limit(1);
+      if (linkedUser?.role === 'SUPER_ADMIN') {
+        if (req.authUser!.role !== 'SUPER_ADMIN') {
+          return res.status(403).json({ error: 'Only a Super Administrator can remove another Super Administrator.' });
+        }
+        const [{ value: activeSuperAdmins }] = await db
+          .select({ value: count() })
+          .from(users)
+          .where(and(eq(users.role, 'SUPER_ADMIN'), eq(users.status, 'active')));
+        if (activeSuperAdmins <= 1) {
+          return res.status(400).json({ error: 'Cannot remove the sole remaining active Super Administrator.' });
+        }
+      }
+    }
+
+    await db.transaction(async (tx) => {
+      // Unlink direct reports before deleting manager profile
+      await tx.update(employees).set({ managerId: null, updatedAt: new Date() }).where(eq(employees.managerId, id));
+
+      // Delete employee record (cascades attendance, leave balances/requests, payroll, expenses, reviews, tickets, offboarding)
+      await tx.delete(employees).where(eq(employees.id, id));
+
+      // Revoke sessions and remove or deactivate linked login account
+      if (target.userId) {
+        await tx.delete(sessions).where(eq(sessions.userId, target.userId));
+        if (removeAccount) {
+          await tx.delete(users).where(eq(users.id, target.userId));
+        } else {
+          await tx
+            .update(users)
+            .set({ status: 'inactive', updatedAt: new Date() })
+            .where(eq(users.id, target.userId));
+        }
+      }
+    });
+
+    await logAudit({
+      req,
+      action: 'EMPLOYEE_DELETED',
+      module: 'employees',
+      resourceType: 'employee',
+      resourceId: id,
+      details: {
+        employeeCode: target.employeeCode,
+        fullName: `${target.firstName} ${target.lastName}`,
+        workEmail: target.workEmail,
+        accountRemoved: Boolean(target.userId && removeAccount),
+      },
+    });
+
+    return res.json({
+      deleted: true,
+      id,
+      employeeCode: target.employeeCode,
+      fullName: `${target.firstName} ${target.lastName}`,
+      accountRemoved: Boolean(target.userId && removeAccount),
+    });
+  } catch (err) {
+    console.error('Delete employee error:', err);
+    return res.status(500).json({ error: 'Failed to delete employee record.' });
   }
 });
 

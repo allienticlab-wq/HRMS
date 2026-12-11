@@ -75,7 +75,7 @@ async function runSeed(): Promise<void> {
       {
         key: 'company_profile',
         value: {
-          companyName: 'Allientic Lab Technologies Pvt. Ltd.',
+          companyName: 'Allientic Lab Technologies',
           brandName: 'Allientic HRMS',
           primaryDomain: 'https://hr.xperiserv.in',
           cin: 'U72900KA2021PTC148290',

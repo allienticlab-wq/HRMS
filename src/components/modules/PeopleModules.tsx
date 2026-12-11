@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { jsPDF } from 'jspdf';
-import { Check, CheckCircle2, FileDown, Plus, Search, Sparkles, UserPlus, X } from 'lucide-react';
+import { AlertTriangle, Check, CheckCircle2, FileDown, Plus, Search, Sparkles, Trash2, UserPlus, X } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { OnboardingWizard, WizardOnboardingRecord } from '../OnboardingWizard';
 
 interface EmployeeRow {
   id: number;
+  userId?: number | null;
   employeeCode: string;
   firstName: string;
   lastName: string;
@@ -93,6 +94,9 @@ export const EmployeesModule: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
   const [selected, setSelected] = useState<EmployeeRow | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<EmployeeRow | null>(null);
+  const [removeAccount, setRemoveAccount] = useState(true);
+  const [deleting, setDeleting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   const [form, setForm] = useState({
@@ -203,6 +207,55 @@ export const EmployeesModule: React.FC = () => {
       setNotice(err instanceof Error ? err.message : 'Update failed.');
     }
   };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    setNotice(null);
+    try {
+      await apiFetch(`/api/employees/${deleteTarget.id}?removeAccount=${removeAccount ? 'true' : 'false'}`, {
+        method: 'DELETE',
+      });
+      setNotice(
+        `Removed ${deleteTarget.firstName} ${deleteTarget.lastName} (${deleteTarget.employeeCode}) from the directory${
+          removeAccount ? ' and revoked their portal account' : ' and deactivated their login'
+        }.`
+      );
+      if (selected?.id === deleteTarget.id) setSelected(null);
+      setDeleteTarget(null);
+      setRemoveAccount(true);
+      await load();
+    } catch (err: unknown) {
+      setNotice(err instanceof Error ? err.message : 'Failed to delete employee.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleDeactivateInstead = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    setNotice(null);
+    try {
+      await apiFetch(`/api/employees/${deleteTarget.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ status: 'inactive' }),
+      });
+      setNotice(`Marked ${deleteTarget.firstName} ${deleteTarget.lastName} as Inactive while preserving historical records.`);
+      if (selected?.id === deleteTarget.id) setSelected(null);
+      setDeleteTarget(null);
+      await load();
+    } catch (err: unknown) {
+      setNotice(err instanceof Error ? err.message : 'Failed to update employee status.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const canDeleteEmployee = (emp: EmployeeRow) =>
+    hasPermission('employees', 'canDelete') &&
+    emp.id !== user?.employeeId &&
+    (!emp.userId || emp.userId !== user?.id);
 
   const filtered = rows.filter((r) => {
     const q = search.toLowerCase();
@@ -343,13 +396,29 @@ export const EmployeesModule: React.FC = () => {
                     <span className="text-slate-400"> · {emp.employmentType}</span>
                   </td>
                   <td className="py-3 px-4 text-right">
-                    <button
-                      type="button"
-                      onClick={() => setSelected(emp)}
-                      className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                    >
-                      View / Edit
-                    </button>
+                    <div className="inline-flex items-center justify-end gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setSelected(emp)}
+                        className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                      >
+                        View / Edit
+                      </button>
+                      {canDeleteEmployee(emp) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDeleteTarget(emp);
+                            setRemoveAccount(true);
+                          }}
+                          title={`Delete ${emp.firstName} ${emp.lastName}`}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-rose-600 dark:text-rose-400 hover:text-rose-700 dark:hover:text-rose-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Delete</span>
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))
@@ -523,15 +592,110 @@ export const EmployeesModule: React.FC = () => {
                 />
                 <span>DPDP Act 2023 Consent recorded for employment, HR, and statutory Zoho Payroll processing.</span>
               </label>
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-                <button type="button" onClick={() => setSelected(null)} className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium">
-                  Close
-                </button>
-                <button type="submit" className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium cursor-pointer">
-                  Save Changes
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <div>
+                  {canDeleteEmployee(selected) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeleteTarget(selected);
+                        setRemoveAccount(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-xs font-medium cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Remove Employee</span>
+                    </button>
+                  )}
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button type="button" onClick={() => setSelected(null)} className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium cursor-pointer">
+                    Close
+                  </button>
+                  <button type="submit" className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium cursor-pointer">
+                    Save Changes
+                  </button>
+                </div>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete / Remove Employee Confirmation Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl">
+            <div className="flex items-start gap-3 mb-4">
+              <div className="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Delete Employee
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  You are about to remove <span className="font-semibold text-slate-800 dark:text-slate-200">{deleteTarget.firstName} {deleteTarget.lastName}</span> ({deleteTarget.employeeCode}).
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-rose-200/80 dark:border-rose-900/50 bg-rose-50/70 dark:bg-rose-950/25 p-3.5 text-xs text-rose-800 dark:text-rose-200 space-y-1 mb-4">
+              <p className="font-medium">Permanent deletion cannot be undone.</p>
+              <p className="text-rose-700/90 dark:text-rose-300/80">
+                This removes the employee directory record along with attendance logs, leave balances, payroll records, and expenses, and immediately revokes active sessions.
+              </p>
+            </div>
+
+            <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 mb-5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={removeAccount}
+                onChange={(e) => setRemoveAccount(e.target.checked)}
+                className="mt-0.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+              />
+              <span>
+                Also delete the linked portal login account ({deleteTarget.workEmail}). If unchecked, the login account will be deactivated instead.
+              </span>
+            </label>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={handleDeactivateInstead}
+                className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium cursor-pointer disabled:opacity-50"
+              >
+                Mark Inactive Instead
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={() => setDeleteTarget(null)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={handleConfirmDelete}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{deleting ? 'Removing...' : 'Delete Permanently'}</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
